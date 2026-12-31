@@ -1,0 +1,29 @@
+# Put this file at .github/workflows/build.yml, and sloop-drum-usbhost.patch in the repository root.
+name: build-sloop-drum
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: me}
+      - uses: actions/checkout@v4
+        with: {repository: isod89/sloop-fm1, ref: bac9c05ea7627449405aa10e48da21d75b6c8c56, path: src}
+      - name: Apply the patch
+        run: cd src && git apply ../me/sloop-drum-usbhost.patch
+      - name: Toolchain and SDK (from JieLi)
+        run: |
+          pip install Pillow
+          sh src/tools/get_toolchain.sh
+          git clone --depth 1 --branch AC79NN_SDK_V1.2.1_2023-12-13 https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git "$HOME/fw-AC79_AIoT_SDK"
+      - name: Build firmware
+        run: cd src && sh build.sh
+      - name: Tests
+        run: |
+          cd src
+          gcc -O2 -w -Ibuild/gen -Ifirmware/src -Ifirmware/hal -o /tmp/drum tests/drum_only_test.c -lm && /tmp/drum
+          gcc -std=c11 -O1 -w -Ifirmware/hal -Ifirmware/src -fsanitize=address,undefined -o /tmp/usb tests/usb_host_test.c && /tmp/usb
+      - name: Local installer page
+        run: cd src && python web/make_site.py build/felucca.fwsc dev build/site && cp build/felucca.fwsc build/site/
+      - uses: actions/upload-artifact@v4
+        with: {name: sloop-drum-firmware, path: src/build/site}
