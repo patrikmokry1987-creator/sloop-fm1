@@ -1,0 +1,3291 @@
+diff --git a/firmware/hal/fm1_usb.h b/firmware/hal/fm1_usb.h
+index 392c768..4d10289 100644
+--- a/firmware/hal/fm1_usb.h
++++ b/firmware/hal/fm1_usb.h
+@@ -65,6 +65,26 @@ FM1_INLINE void fm1_usb_off(void)
+     FM1_USB_IO_CON0 = 0x0Cu;
+ }
+ 
++/* USB MIDI host (from felucca-bsp chip/fm1_usb.h, MPL-2.0, (C) 2026 Adrien Tibi): D+/D- inputs with pull-downs,
++ * PHY on, SIE out of reset, VBUS valid. Nothing here drives VBUS: the port needs power from outside. */
++FM1_INLINE void fm1_usb_host_attach(void *ep0)
++{
++    uint32_t n;
++    FM1_CLK_CON1 &= ~3u;                                /* USB clock = PLL48M */
++    FM1_USB_EP0_ADR = (uint32_t)(uintptr_t)ep0;
++    for (n = 1; n <= 3u; n++)
++        FM1_USB_EP_RADR(n) = (uint32_t)(uintptr_t)ep0;
++    FM1_USB_EP4_RADR = (uint32_t)(uintptr_t)ep0;
++    FM1_USB_CON0 = 0;
++    FM1_USB_CON1 = 0;
++    FM1_USB_IO_CON0 = 0;
++    FM1_USB_IO_CON0 |= (1u << 10) | (1u << 9) | (1u << 5) | (1u << 4);
++    FM1_USB_IO_CON0 &= ~((1u << 11) | (1u << 8));
++    FM1_USB_CON0 |= 0x25u;                              /* PHY_ON | USB_NRST | VBUS */
++}
++/* D+ / D- levels: both 0 = nothing attached */
++FM1_INLINE uint32_t fm1_usb_line(void) { return (FM1_USB_CON0 >> 16) & 3u; }
++
+ /* SIE access through CON1: only while CON0.bit2 (USB_NRST) is set */
+ FM1_INLINE uint32_t fm1_usb_sie_on(void) { return FM1_USB_CON0 & 4u; }
+ FM1_INLINE void fm1_usb_sie_wr_start(uint32_t r, uint32_t v)
+diff --git a/firmware/src/arranger_scene.c b/firmware/src/arranger_scene.c
+index 1495a7e..8c6f03b 100644
+--- a/firmware/src/arranger_scene.c
++++ b/firmware/src/arranger_scene.c
+@@ -67,7 +67,7 @@ static void song_restore(void)                 /* (audio ISR: seq_stop) */
+         trk[i].arp_ch[0] = trk[i].arp_ch[1] = trk[i].arp_ch[2] = 0;
+     }
+     proj_apply(&song_keep, 1);
+-    song.sel = (uint8_t)(song_keep.sel < NTRK ? song_keep.sel : 0u);
++    song.sel = (uint8_t)(SLOOP_DRUM_ONLY ? TRK_DRUM : song_keep.sel < NTRK ? song_keep.sel : 0u);
+     sync_reload = 1;
+     ui.force = 1;
+ }
+diff --git a/firmware/src/audio.c b/firmware/src/audio.c
+index d0c3286..111a8f3 100644
+--- a/firmware/src/audio.c
++++ b/firmware/src/audio.c
+@@ -21,9 +21,6 @@ struct felucca_dbg {
+ } felucca_dbg __attribute__((section(".noinit")));
+ static volatile uint32_t audio_halves, audio_max_us;
+ static volatile uint32_t t5_nested_ticks;              /* TIMER4 ticks TIMER5 spent nested in this ISR (main.c) */
+-#define SCOPE_N 512u
+-static int16_t scope_buf[SCOPE_N], scope_bufr[SCOPE_N];   /* left, right (the visualiser): the mix at full level */
+-static uint32_t scope_w;
+ 
+ static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15 -> 24 bit */
+ {
+@@ -33,11 +30,6 @@ static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15
+     uac_tap(usb_full_now ? usb_out : out, n);           /* the USB audio input: the master output, or at full level */
+ #endif
+     for (i = 0; i < n; i++) {
+-        if (i & 1u)
+-        {
+-            scope_bufr[scope_w & (SCOPE_N - 1u)] = vis_tap[2u * i + 1u];   /* (fx.c: MASTER all the way up) */
+-            scope_buf[scope_w++ & (SCOPE_N - 1u)] = vis_tap[2u * i];
+-        }
+         out[2u * i] <<= OUT_SHIFT;
+         out[2u * i + 1u] <<= OUT_SHIFT;
+     }
+diff --git a/firmware/src/core.h b/firmware/src/core.h
+index e6b875c..bbfa673 100644
+--- a/firmware/src/core.h
++++ b/firmware/src/core.h
+@@ -11,6 +11,9 @@
+ #define NPART 3                  /* synth parts: tracks 1..3 */
+ #define NTRK 4                   /* + the drum track */
+ #define TRK_DRUM 3
++#ifndef SLOOP_DRUM_ONLY
++#define SLOOP_DRUM_ONLY 1        /* one track: the drum machine; the synth tracks never play */
++#endif
+ enum { V_POLY, V_MONO, V_LEGATO, V_UNISON };   /* P_VOICE */
+ #define NSTEP 64
+ #define HALF_FRAMES 256          /* I2S half buffer: 5.8 ms at 44.1 kHz */
+diff --git a/firmware/src/felucca.c b/firmware/src/felucca.c
+index 9b0d354..2c858ca 100644
+--- a/firmware/src/felucca.c
++++ b/firmware/src/felucca.c
+@@ -41,6 +41,9 @@
+ #define FELUCCA_CDC 0            /* USB CDC-ACM serial console, a developer's tool (menu USB SERIAL). 2.7: out of the FM-1
+                                   * build (its 6-8 KB: the flash is full); FELUCCA_CDC=1 builds it back */
+ #endif
++#ifndef FELUCCA_USB_HOST
++#define FELUCCA_USB_HOST 1       /* menu I/O > USB HOST: MIDI host for a device behind a powered hub */
++#endif
+ #ifndef FELUCCA_UAC                      /* (before usb.c: it defaults to 0) */
+ #define FELUCCA_UAC 1            /* USB audio input: the master output, 16-bit stereo 44.1 kHz (usb.c, after Felucca 1.0) */
+ #endif
+@@ -65,7 +68,6 @@
+ #include "ui_studio.c"
+ #include "icons.c"           /* parameter icons (FELUCCA_ICONS), used by ui_draw.c */
+ #include "ui_draw.c"
+-#include "ui_vis.c"           /* the full-screen visualiser (HOME on HOME, 2.4) */
+ #include "ui_layers.c"       /* hold a function button: what the keys and knobs do (TE style) */
+ #include "ui_menu.c"
+ #include "ui_input.c"
+diff --git a/firmware/src/fx.c b/firmware/src/fx.c
+index 75fc88c..27ab049 100644
+--- a/firmware/src/fx.c
++++ b/firmware/src/fx.c
+@@ -162,9 +162,6 @@ static inline int32_t knee(int32_t x)
+ static uint8_t usb_full;                 /* menu USB AUDIO: 0 MASTER (follows the knob), 1 FULL (panel.c lights_word) */
+ static uint8_t usb_full_now;             /* this render fills usb_out (audio.c) */
+ static int32_t usb_out[2u * CTL];
+-/* the visualiser's input (audio.c fills the scope with it): the mix as if MASTER were all the way up, so the
+- * picture does not follow the volume knob, even at 0 (2.4). The same soft knee as the output, no limiter state */
+-static int16_t vis_tap[2u * CTL];
+ static struct { int32_t dc[2], dce[2], lc[4], lce[4]; } uo;
+ static void master_pre_usb(int32_t *l, int32_t *r)      /* (USB AUDIO = FULL: its own state) */
+ {
+@@ -1239,10 +1236,6 @@ static void mix_block(int32_t *out, uint32_t n)
+             ol[i] = MULQ12R(mix_l[i], m, 2);           /* (#4: rounded; (x >> 2) * m >> 10 floored to 4 LSB) */
+             orr[i] = MULQ12R(mix_r[i], m, 2);
+             master_pre(&ol[i], &orr[i]);
+-            if ((i & 1u)) {                             /* the visualiser: every other sample, as audio.c reads it */
+-                vis_tap[2u * i] = (int16_t)knee(mix_l[i]);
+-                vis_tap[2u * i + 1u] = (int16_t)knee(mix_r[i]);
+-            }
+             if (usb_full_now) {                         /* USB AUDIO = FULL: MASTER all the way up (4096) */
+                 ul[i] = mix_l[i], ur[i] = mix_r[i];     /* (#4: x 4096 / 4096, every bit; it was floored to 4 LSB) */
+                 master_pre_usb(&ul[i], &ur[i]);
+diff --git a/firmware/src/main.c b/firmware/src/main.c
+index be0702d..e8b0717 100644
+--- a/firmware/src/main.c
++++ b/firmware/src/main.c
+@@ -181,7 +181,7 @@ UI_SMALL static void felucca_init(void)
+         track_defaults_steps(t);              /* the sequencers start empty */
+     }
+     TDRUM->p[P_E0] = DRUM_DEFAULT_KIT;        /* the 808 kit */
+-    song.sel = 0;
++    song.sel = SLOOP_DRUM_ONLY ? TRK_DRUM : 0;
+     song.master_q12 = 2048;
+     autosave_resume();                        /* the project as it was left (project.c) */
+     song.g[G_SYNC] = (int16_t)lights_sync;    /* a setting of the FM-1 (panel.c) */
+@@ -257,6 +257,15 @@ UI_SMALL static void fm1_main(void)
+     for (;;) {
+         uint32_t m = fm1_ms;
+         fm1_wdt_feed();
++#if FELUCCA_USB_HOST
++        usb_host_task(fm1_ms);                          /* the mode change, finding the device (may block) */
++        {
++            static const char *const M[] = {0, "ON", "OFF", "MIDI FOUND", "NO MIDI", "LOW SPEED", "LOST"};
++            uint32_t msg = usb_host_message();
++            if (msg && msg < sizeof M / sizeof M[0])
++                ui_say("USB HOST ", M[msg]);
++        }
++#endif
+         usb_retry(fm1_ms);
+         if ((uint32_t)(m - healthy_since) >= 30000u && bootguard.pending) {
+             bootguard_clear(&bootguard);     /* 30 s of this boot, even if TIMER4 survived reset */
+diff --git a/firmware/src/project.c b/firmware/src/project.c
+index 2a893d7..1b3c3ba 100644
+--- a/firmware/src/project.c
++++ b/firmware/src/project.c
+@@ -657,7 +657,7 @@ UI_SMALL static void project_apply(const project_t *p)
+         ex_off[k] = 0;                                  /* (2.7.1) MIDI EXPRESSION: full again, as after CC 121 */
+     fm1_irq_off();                                      /* the audio ISR must not see half a project */
+     proj_apply(p, 1);
+-    song.sel = (uint8_t)(p->sel < NTRK ? p->sel : 0u);
++    song.sel = (uint8_t)(SLOOP_DRUM_ONLY ? TRK_DRUM : p->sel < NTRK ? p->sel : 0u);
+     fm1_irq_on();
+     for (k = 0; k < NPART; k++)                         /* a format 1 project: the default sounds of tracks 2, 3 */
+         if (p->t[k].preset == 0xFFu) {
+@@ -746,7 +746,7 @@ UI_SMALL static void autosave_resume(void)              /* power-on: the project
+     }
+     drch_seed = 0;
+     proj_apply(q, 1);
+-    song.sel = (uint8_t)(q->sel < NTRK ? q->sel : 0u);
++    song.sel = (uint8_t)(SLOOP_DRUM_ONLY ? TRK_DRUM : q->sel < NTRK ? q->sel : 0u);
+     proj_foreign_parts(q);                         /* (2.8.4) Clipper's working project: its own sounds, default */
+     for (n = 0; n < NPART; n++)
+         trk[n].engine = trk[n].eng_req;        /* (nothing sounds yet: no fade) */
+diff --git a/firmware/src/scratch.h b/firmware/src/scratch.h
+index c750645..bafc178 100644
+--- a/firmware/src/scratch.h
++++ b/firmware/src/scratch.h
+@@ -3,8 +3,6 @@
+ /* One scratch for the main loop's short-lived buffers that are never alive at the same time:
+  *   st     the storage payload (storage.c st_buf): filled and consumed inside one st_load / st_save /
+  *          st_current call and its caller's next lines (dsu_boot, fm6_bank_scan read it right after);
+- *   vis    the visualiser's frame snapshot (ui_vis.c vis_l / vis_r): refilled by every vis_draw;
+- *   snap   the HOME oscilloscope's (ui_draw.c graph_scope): refilled by every call;
+  * None is touched by the audio interrupt or by TIMER5's poll; none is read after a return to the main
+  * loop; a flash access never happens inside a draw, nor a draw inside a flash access. 3,840 B instead
+  * of 6,912 (2.7 beta: the update's buffers stay its own, ota.c as in 2.6). Each user asserts its size against its own constant. */
+@@ -12,6 +10,4 @@
+ #include <stdint.h>
+ static union {
+     uint8_t st[4096 - 256];                  /* ST_PAYLOAD_MAX (storage.c) */
+-    int16_t vis[2][512];                     /* VIS_FFT (ui_vis.c): left, right */
+-    int16_t snap[512];                       /* SCOPE_N (ui_draw.c) */
+ } main_scratch __attribute__((aligned(4)));
+diff --git a/firmware/src/seq.c b/firmware/src/seq.c
+index 379606c..b316006 100644
+--- a/firmware/src/seq.c
++++ b/firmware/src/seq.c
+@@ -1892,6 +1892,8 @@ static void input_on(track_t *t, uint32_t note, uint32_t vel)
+         drum_input(midi_drum_lane(note), vel_lvl(vel), 0, 1);
+         return;
+     }
++    if (SLOOP_DRUM_ONLY)
++        return;                                   /* no synth voices */
+     last_note = (uint8_t)note;
+     {   /* (2.6) played again under the pedal: the note-off it waited with first (the arp's key count, a recording's
+          * note end), then this one held by its key */
+@@ -3524,6 +3526,8 @@ static void events_block(uint32_t n)
+             if (!t)
+                 continue;                                 /* (GLO > MIDI > OTHER = OFF: a channel no track has) */
+         }
++        if (SLOOP_DRUM_ONLY && !is_drum(t))
++            continue;
+         if (is_drum(t)) {
+             if (st == 0x90u && d2)
+                 drum_input(midi_drum_lane(d1), vel_lvl(d2), 0, 1);
+@@ -3557,11 +3561,11 @@ static void events_block(uint32_t n)
+                     }
+         mi_pen[0] = mi_pen[1] = mi_pen[2] = mi_pen[3] = 0;
+     }
+-    for (i = 0; i < NTRK; i++)
++    for (i = SLOOP_DRUM_ONLY ? TRK_DRUM : 0; i < NTRK; i++)
+         seq_tick(&trk[i], adv);
+     click_tick();
+     roll_block(adv);
+-    for (i = 0; i < NPART; i++)
++    for (i = 0; i < NPART && !SLOOP_DRUM_ONLY; i++)
+         arp_tick(&trk[i], adv);
+     if (song.playing) {
+         song.tick++;
+diff --git a/firmware/src/ui.c b/firmware/src/ui.c
+index 5d33b97..29673b1 100644
+--- a/firmware/src/ui.c
++++ b/firmware/src/ui.c
+@@ -1033,7 +1033,7 @@ UI_SMALL static const param_desc_t *home_param(uint32_t k, int16_t **vp)
+ /* select track i (KNOB 1 on TRACKS, the editor): its sound, pages and pattern from now on */
+ UI_SMALL static void track_select(uint32_t i)
+ {
+-    if (i >= NTRK || i == song.sel)
++    if (i >= NTRK || i == song.sel || (SLOOP_DRUM_ONLY && i != TRK_DRUM))
+         return;
+     song.sel = (uint8_t)i;
+     rec_follow(i);                                   /* LIVE: recording follows the selected track */
+diff --git a/firmware/src/ui_draw.c b/firmware/src/ui_draw.c
+index e2f712b..86ba9b0 100644
+--- a/firmware/src/ui_draw.c
++++ b/firmware/src/ui_draw.c
+@@ -432,7 +432,7 @@ UI_SMALL static uint32_t graph_signature(void)
+         for (i = 0; i < 4u; i++)
+             h = str_hash(str_hash(str_hash(h ^ ui.big_c[i] * 31u, ui.big_v[i]), ui.big_l[i]), ui.big_u[i]);
+     if (ui.home)
+-        return h ^ (ui.frame / 2u);                  /* scope: redraw every other frame */
++        return h ^ (uint32_t)TDRUM->p[P_E0] * 2654435761u;   /* HOME: the kit name */
+     h ^= (uint32_t)pg->graph * 131u + TSEL->eng_req + song.sel * 7777u;
+     for (i = 0; i < P_COUNT; i++)
+         h = (h ^ (uint32_t)t->p[i]) * 16777619u;
+@@ -679,35 +679,6 @@ UI_SMALL static void draw_tracks(void)
+     }
+ }
+ 
+-/* oscilloscope of the output, triggered on a rising zero crossing */
+-#include "scratch.h"                                /* sloop-lab: the snapshot in the main loop's shared scratch */
+-_Static_assert(sizeof main_scratch.snap == SCOPE_N * sizeof(int16_t), "the scratch holds the snapshot");
+-UI_SMALL static void graph_scope(uint16_t c)
+-{
+-    int16_t *snap = main_scratch.snap;
+-    uint32_t w = scope_w, i, trig = 0;
+-    int32_t py = 50, x, peak = 1500;
+-    for (i = 0; i < SCOPE_N; i++) {
+-        snap[i] = scope_buf[(w + i) & (SCOPE_N - 1u)];
+-        if (snap[i] > peak)
+-            peak = snap[i];
+-        else if (-snap[i] > peak)
+-            peak = -snap[i];
+-    }
+-    for (i = 1; i < SCOPE_N - 240u; i++)
+-        if (snap[i - 1] < 0 && snap[i] >= 0) {
+-            trig = i;
+-            break;
+-        }
+-    cv_line(0, 50, 239, 50, C_LINE);
+-    for (x = 0; x < 240; x++) {
+-        int32_t y = 50 - snap[trig + (uint32_t)x] * 44 / peak;   /* auto-scaled */
+-        if (x)
+-            cv_line(x - 1, py, x, y, c);
+-        py = y;
+-    }
+-}
+-
+ /* SLOOP 2.4: a page without a graph (EDIT, VOICE, the DEST pages, GLOBAL, MASTER, SYSTEM...): its values
+  * large in the empty space, 2 x 2 as the knobs (KNOB 1 2 / KNOB 3 4), the one turned in white; one value
+  * alone (FILTER) across the width. The columns (draw_columns, drawn first) fill ui.big_* */
+@@ -753,7 +724,8 @@ UI_SMALL static void draw_graph(void)
+     cv_begin(240, H_GRAPH, C_BLACK);
+     cv_oy = G_OY;
+     if (ui.home) {
+-        graph_scope(c);
++        const char *k = DRUM_KIT_NAMES[drum_kit()];
++        cv_text((240 - text_w(&FONT_L, k)) / 2, 36, &FONT_L, k, c);
+     } else if (drum_note) {                          /* a page the drum track has no use for */
+         static const char *const L[2] = {"DRUM TRACK", "SEQ  TRACKS  GLO DRUMS"};
+         cv_text((240 - text_w(&FONT_S, L[0])) / 2, 26, &FONT_S, L[0], C_HI);
+@@ -1046,9 +1018,6 @@ UI_SMALL static void ui_timers(void)
+         ui.hot_t--;
+ }
+ 
+-static void vis_draw(void);                     /* ui_vis.c */
+-static int vis_shown(void);
+-static uint8_t vis_on, vis_shown_last, vis_name_t;   /* the visualiser (ui_vis.c): on, drawn last frame, its name's time */
+ UI_SMALL static void ui_draw(void)
+ {
+     ui.frame++;
+@@ -1114,18 +1083,6 @@ UI_SMALL static void ui_draw(void)
+         ui.force = 0;
+         return;
+     }
+-    if (vis_shown()) {                                  /* the visualiser over the TRACKS screen */
+-        vis_draw();
+-        ui_timers();
+-        ui.force = 0;
+-        return;
+-    }
+-    if (vis_shown_last) {                               /* back from it */
+-        vis_shown_last = 0;
+-        vis_on = 0;
+-        lcd_fill(0, 0, 240, 240, C_BLACK);
+-        ui.force = 1;
+-    }
+     if (!ui.home && cur_page()->scope == SC_TRK) {
+         studio_tracks_draw();
+         ui_timers();
+diff --git a/firmware/src/ui_input.c b/firmware/src/ui_input.c
+index b25fbbf..2602d60 100644
+--- a/firmware/src/ui_input.c
++++ b/firmware/src/ui_input.c
+@@ -1199,12 +1199,7 @@ UI_SMALL static void ui_input(void)
+     }
+ #endif
+     if (home == BT_TAP) {                               /* HOME acts on release: a hold opens the menu */
+-        if (!ui.home && cur_page()->scope == SC_TRK && !vis_on)
+-            vis_open();                                 /* HOME on HOME: the visualiser (ui_vis.c) */
+-        else {
+-            vis_on = 0;                                 /* (HOME again: back to the TRACKS screen) */
+-            go_home();
+-        }
++        go_home();
+     }
+     cursor_fix();                                       /* LEN may have changed (knob, editor, load) */
+     if (on_notes_page()) {                              /* (2.7.2) OCT+ held: the note's sheet; tapped: as before */
+@@ -1278,13 +1273,6 @@ UI_SMALL static void ui_input(void)
+     }
+     if ((s = panel_enc(EN_ALGO)) != 0 && !ft_on)     /* ALGORITHM: the selected track, on every page (not in a take) */
+         track_select((uint32_t)clamp((int32_t)song.sel + (s > 0 ? 1 : -1), 0, NTRK - 1));
+-    if (vis_shown() && !rec_wait && !ft_on) {           /* the visualiser: SELECT its style; KNOB 1..4 (the TRACKS
+-                                                         * screen's, out of sight) do nothing */
+-        if ((s = panel_enc(EN_SELECT)) != 0)
+-            vis_select(s);
+-        for (k = 0; k < 4u; k++)
+-            panel_enc(EN_K1 + k);
+-    }
+     if ((s = panel_enc(EN_SELECT)) != 0 && (rec_wait || ft_on || !page_walk(s))) {   /* SELECT: the pages of the
+                                                      * family shown, else (and on the REC screen) the tempo */
+         song.g[G_BPM] = (int16_t)clamp(song.g[G_BPM] + accel(EN_SELECT, s, 200), GP[G_BPM].min, GP[G_BPM].max);
+diff --git a/firmware/src/ui_menu.c b/firmware/src/ui_menu.c
+index ff8b1e1..475a3c4 100644
+--- a/firmware/src/ui_menu.c
++++ b/firmware/src/ui_menu.c
+@@ -11,14 +11,14 @@ enum { MI_COLOR, MI_ZOOM, MI_ACCEL, MI_LIGHTS, MI_KEYS, MI_NOTES, MI_LOWCUT, MI_
+ #if FELUCCA_CDC
+        MI_SERIAL,
+ #endif
+-       MI_RATE, MI_FRESO, MI_ADV, MI_DPREV, MI_CPU1, MI_PANEL, MI_LCLEAR, MI_ABOUT, MI_COUNT };
++       MI_RATE, MI_FRESO, MI_ADV, MI_DPREV, MI_HOST, MI_CPU1, MI_PANEL, MI_LCLEAR, MI_ABOUT, MI_COUNT };
+ static const char *const MI_NAME[MI_COUNT] = {"COLOR", "ZOOM", "KNOB ACCEL", "LIGHTS", "KEYS", "NOTES", "SPEAKER LOWCUT", "USB AUDIO",
+ #if FELUCCA_CDC
+                                               "USB SERIAL",
+ #endif
+-                                              "USB RATE", "FILTER RESO", "STEP ADVANCE", "DRUM PREVIEW", "2ND CORE", "HARDWARE CALIBRATION", "MIDI LEARN CLEAR", "ABOUT"};
+-enum { MS_SCREEN, MS_LIGHTS, MS_AUDIO, MS_SEQ, MS_SYSTEM, MS_COUNT };   /* (2.7.1: SEQ) */
+-static const char *const MS_NAME[MS_COUNT] = {"SCREEN", "LIGHTS", "AUDIO", "SEQ", "SYSTEM"};   /* (AUDIO: and USB) */
++                                              "USB RATE", "FILTER RESO", "STEP ADVANCE", "DRUM PREVIEW", "USB HOST", "2ND CORE", "HARDWARE CALIBRATION", "MIDI LEARN CLEAR", "ABOUT"};
++enum { MS_SCREEN, MS_LIGHTS, MS_AUDIO, MS_IO, MS_SYSTEM, MS_COUNT };   /* (2.7.1: SEQ) */
++static const char *const MS_NAME[MS_COUNT] = {"SCREEN", "LIGHTS", "AUDIO", "I/O", "SYSTEM"};   /* (AUDIO: and USB) */
+ static const uint8_t MS_FIRST[MS_COUNT + 1] = {MI_COLOR, MI_LIGHTS, MI_LOWCUT, MI_ADV, MI_CPU1, MI_COUNT};   /* rows of each */
+ 
+ UI_SMALL static int mi_cpu1_have(void)                      /* the second core is running (cpu1.c; the host tests have no cpu1.c) */
+@@ -69,6 +69,13 @@ UI_SMALL static const char *mi_value(uint32_t i, uint16_t *c)
+     case MI_NOTES: return lights_notes ? "ON" : "OFF";
+     case MI_LOWCUT: return settings.lowcut ? "ON" : "OFF";
+     case MI_USB: return usb_full ? "FULL" : "MASTER";
++    case MI_HOST:
++#if FELUCCA_USB_HOST
++        return !uh.want ? "OFF" : usb_host_connected() ? "ON: MIDI" : "ON: WAITING";
++#else
++        *c = C_DIM;
++        return "OFF";
++#endif
+ #if FELUCCA_CDC
+     case MI_SERIAL: return usb_serial ? "ON" : "OFF";
+ #endif
+@@ -112,6 +119,9 @@ UI_SMALL static void draw_menu(void)
+                    settings.zoom * 104729u + lights_lvl * 1299709u + lights_keys * 15485863u + ml_count() * 2654435u +
+                    lights_notes * 32452843u + usb_full * 49979687u + usb_serial * 86028121u + usb_rate * 15486719u + theme_shown() * 32452867u + theme.crc + cpu1_off * 122949829u +
+                    knob_accel_off * 179424673u + drum_preview * 236887691u + step_adv_off * 373587883u + flt_reso * 512927357u;
++#if FELUCCA_USB_HOST
++    sig += uh.want * 776531401u + usb_host_connected() * 915488749u;
++#endif
+     if (!ui.force && sig == ui.menu_sig)
+         return;
+     ui.menu_sig = sig;
+@@ -248,6 +258,11 @@ UI_SMALL static void mi_set(uint32_t i, int32_t s)
+     case MI_ACCEL:                                     /* (2.7) right ON, left OFF; OCT+ toggles (ui_input.c accel) */
+         knob_accel_off = (uint8_t)(s > 0 ? 0u : s < 0 ? 1u : !knob_accel_off);
+         break;
++    case MI_HOST:                                      /* right ON, left OFF; never saved: boots as a device */
++#if FELUCCA_USB_HOST
++        usb_host_switch(s > 0 ? 1u : s < 0 ? 0u : !uh.want);
++#endif
++        break;
+     case MI_ADV:                                       /* (2.7.1) right ON, left OFF; OCT+ toggles (ui_input.c seq_entry) */
+         step_adv_off = (uint8_t)(s > 0 ? 0u : s < 0 ? 1u : !step_adv_off);
+         break;
+diff --git a/firmware/src/ui_studio.c b/firmware/src/ui_studio.c
+index cec769e..d30a56c 100644
+--- a/firmware/src/ui_studio.c
++++ b/firmware/src/ui_studio.c
+@@ -237,7 +237,7 @@ UI_SMALL static void studio_tracks_draw(void)
+     uint32_t i, j;
+     int32_t sect = song.playing && live_sec >= 0 ? live_sec : (int32_t)song.g[G_SLOT] - 1;   /* (2.7.2) the section playing */
+     te_header("tracks", TE_G3, &head, sect);
+-    for (i = 0; i < NTRK; i++) {
++    for (i = SLOOP_DRUM_ONLY ? TRK_DRUM : 0; i < NTRK; i++) {
+         track_t *t = &trk[i];
+         char b[24], e[16];
+         uint32_t selected = song.sel == i, len = (uint32_t)clamp(t->p[P_SLEN], 1, 64);
+@@ -261,7 +261,7 @@ UI_SMALL static void studio_tracks_draw(void)
+         cv_begin(240, 36, C_BLACK);
+         cv_rect(2, 3, 26, 30, selected ? col : dim);   /* the track tile */
+         {
+-            char n[2] = {(char)('1' + i), 0};
++            char n[2] = {SLOOP_DRUM_ONLY ? 'D' : (char)('1' + i), 0};
+             cv_text(11, 10, &FONT_S, n, selected ? C_BLACK : col);
+         }
+         cv_text(34, 1, &FONT_S, b, selected ? C_WHITE : TE_G4);
+@@ -299,7 +299,7 @@ UI_SMALL static void studio_tracks_draw(void)
+         cv_rect(198, 23, 38, 5, TE_G1);                /* the level */
+         if (!silent)
+             cv_rect(198, 23, (int32_t)level * 38 / 127, 5, selected ? col : TE_G3);
+-        cv_blit(0, 40 + i * 36);
++        cv_blit(0, 40 + (SLOOP_DRUM_ONLY ? 0 : i) * 36);
+     }
+     {   /* KNOB 1 swing (the global groove), 2 level, 3 steps, 4 pan of the selected track */
+         track_t *t = TSEL;
+@@ -778,10 +778,10 @@ UI_SMALL static void rec_rows(uint32_t rt, uint32_t take, uint32_t y0, uint32_t
+         return;
+     *cache = sig;
+     cv_begin(240, 76, C_BLACK);
+-    for (i = 0; i < NTRK; i++) {
++    for (i = SLOOP_DRUM_ONLY ? TRK_DRUM : 0; i < NTRK; i++) {
+         const track_t *t = &trk[i];
+         uint32_t len = (uint32_t)clamp(t->p[P_SLEN], 1, 64), armed = i == rt;
+-        int32_t y = (int32_t)i * 19;
++        int32_t y = SLOOP_DRUM_ONLY ? 0 : (int32_t)i * 19;
+         char b[16];
+         if (armed) cv_rect(0, y, 240, 18, TE_RED), cv_rect(1, y + 1, 238, 16, C_BLACK);
+         cv_rect(4, y + 3, 12, 12, armed ? TE_COL[i] : TE_DIM[i]);
+diff --git a/firmware/src/ui_vis.c b/firmware/src/ui_vis.c
+deleted file mode 100644
+index 6099a1a..0000000
+--- a/firmware/src/ui_vis.c
++++ /dev/null
+@@ -1,654 +0,0 @@
+-/* SPDX-License-Identifier: GPL-3.0-only */
+-/* SLOOP 2.4: the full-screen visualiser. On HOME (the TRACKS screen), HOME tapped opens it; HOME again or
+- * any page closes it; SELECT steps through the twelve styles (the name shows a second); a layer held shows
+- * its screen as ever, then the visualiser comes back. The keys, PLAY and REC work as always.
+- *   1 OSCILLOSCOPE  2 SPECTRUM  3 SPECTROGRAM  4 LISSAJOUS  5 VU METERS  6 CIRCLE
+- *   7 TAPE  8 LCD  9 BOUNCE  10 ORBIT  11 WIRES  12 SLOOP (the logo: the sail's bands are the tracks)
+- * It reads what the audio already leaves for the UI: the scope buffers (audio.c, the mix at 22 kHz, left and
+- * right, as if MASTER were all the way up: the picture does not follow the volume knob, even at 0), the tracks' peaks (fx.c / drums.c, as the TRACKS meters read them), the notes that started
+- * (voice.c vis_hit) and the transport clock. Everything is drawn in the main loop, every other frame, in two
+- * bands of 120 rows (the canvas holds 124): no cost to the audio. */
+-#define VIS_N 12u
+-static const char *const VIS_NAME[VIS_N] = {"OSCILLOSCOPE", "SPECTRUM", "SPECTROGRAM", "LISSAJOUS", "VU METERS",
+-                                            "CIRCLE", "TAPE", "LCD", "BOUNCE", "ORBIT", "WIRES", "SLOOP"};
+-/* vis_on, vis_shown_last, vis_name_t: ui_draw.c; vis_style: panel.c (kept with the settings) */
+-#define VIS_FFT 512u
+-#define VIS_SG_W 48u                                /* spectrogram: 48 columns of 5 px, 72 rows of 3 px */
+-#define VIS_SG_H 72u
+-static int16_t vis_re[VIS_FFT] __attribute__((section(".pool"))), vis_im[VIS_FFT] __attribute__((section(".pool")));
+-#include "scratch.h"                                /* sloop-lab: this frame's scope snapshot, in the shared scratch */
+-#define vis_l (main_scratch.vis[0])
+-#define vis_r (main_scratch.vis[1])
+-_Static_assert(sizeof main_scratch.vis[0] == VIS_FFT * sizeof(int16_t), "the scratch holds the snapshot");
+-static uint8_t vis_sg[VIS_SG_H][VIS_SG_W] __attribute__((section(".pool")));
+-static uint8_t vis_lj[3][256][2];                   /* Lissajous: the last three frames' points */
+-static struct {
+-    int32_t scale, ljscale, peak;                   /* auto-scales (smoothed peaks), this frame's peak */
+-    int16_t bar[32], cap[32], capv[32];             /* spectrum: bars, caps and their fall speed (0..1000) */
+-    int16_t vu[5], pk[5], pkt[5];                   /* VU: tracks + master, peak holds */
+-    int16_t lvl[5];                                 /* the tracks' levels (0..1000) this frame, the master */
+-    int16_t bh[4], bv[4];                           /* BOUNCE: height and speed (1/256 units) */
+-    uint8_t flash[4], kick;                         /* frames since a note started (0 = none) / a kick, fading */
+-    int16_t wamp[4];                                /* WIRES: each string's swing (0..1000) */
+-    uint8_t wn[4];                                  /* its wave count (from the note) */
+-    uint32_t free_q8, last_ms, wph;                 /* beats (1/256) when stopped; the wires' phase */
+-    uint8_t lj_n;
+-} vs;
+-/* the spectrum's 32 bands: bins of the 512-point FFT at 22 050 Hz (43 Hz each), 40 Hz .. 10 kHz */
+-static const uint8_t VIS_EDGE[33] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 25, 29, 35,
+-                                     41, 49, 58, 69, 82, 98, 116, 138, 164, 195, 232};
+-
+-static int vis_shown(void) { return vis_on && !ui.home && !ui.menu && cur_page()->scope == SC_TRK; }
+-static void vis_open(void)
+-{
+-    vis_on = 1;
+-    vis_name_t = 30;
+-    ui.force = 1;
+-}
+-static int32_t isin(uint32_t a) { return SINE[a & 1023u]; }          /* a: 1024 a turn; Q15 */
+-static int32_t icos(uint32_t a) { return SINE[(a + 256u) & 1023u]; }
+-static uint16_t mix565(uint16_t a, uint16_t b, int32_t k)              /* a -> b, k 0..256 */
+-{
+-    int32_t r = (a >> 11) + ((((b >> 11) - (a >> 11)) * k) >> 8);
+-    int32_t g = ((a >> 5) & 63) + (((((b >> 5) & 63) - ((a >> 5) & 63)) * k) >> 8);
+-    int32_t bl = (a & 31) + ((((b & 31) - (a & 31)) * k) >> 8);
+-    return (uint16_t)(r << 11 | g << 5 | bl);
+-}
+-/* |x| (Q15) -> 0..1000 over 48 dB (8 log2: 6 dB a step of 8) */
+-static int32_t vis_lvl(int32_t a)
+-{
+-    int32_t lg = 0, v;
+-    if (a < 0)
+-        a = -a;
+-    if (a < 16)
+-        return 0;
+-    while ((a >> lg) > 1)
+-        lg++;
+-    v = lg * 8 + (((a << 3) >> lg) & 7);           /* 120 = 0 dB */
+-    return clamp((v - 56) * 1000 / 64, 0, 1000);
+-}
+-
+-/* ---- drawing helpers (canvas coordinates; cv_oy picks the band) ---- */
+-static void vis_ellipse(int32_t cx, int32_t cy, int32_t rx, int32_t ry, uint16_t c)
+-{
+-    int32_t y;
+-    if (rx < 1 || ry < 1)
+-        return;
+-    for (y = -ry; y <= ry; y++) {
+-        int32_t w = 0;
+-        while (w <= rx && (w * w) * (ry * ry) + (y * y) * (rx * rx) <= (rx * rx) * (ry * ry))
+-            w++;
+-        if (w)
+-            cv_rect(cx - w + 1, cy + y, 2 * w - 1, 1, c);
+-    }
+-}
+-static void vis_circle(int32_t cx, int32_t cy, int32_t r, uint16_t c)  /* an outline */
+-{
+-    int32_t x = r, y = 0, e = 1 - r;
+-    while (x >= y) {
+-        cv_pset(cx + x, cy + y, c), cv_pset(cx - x, cy + y, c), cv_pset(cx + x, cy - y, c), cv_pset(cx - x, cy - y, c);
+-        cv_pset(cx + y, cy + x, c), cv_pset(cx - y, cy + x, c), cv_pset(cx + y, cy - x, c), cv_pset(cx - y, cy - x, c);
+-        y++;
+-        if (e < 0)
+-            e += 2 * y + 1;
+-        else
+-            e += 2 * (y - --x) + 1;
+-    }
+-}
+-static void vis_thick(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t c)   /* 2 px */
+-{
+-    cv_line(x0, y0, x1, y1, c);
+-    cv_line(x0, y0 + 1, x1, y1 + 1, c);
+-}
+-/* a polygon, points in 1/16 px (n <= 8), filled by scan lines (even-odd) inside the band */
+-static void vis_poly(const int32_t *px, const int32_t *py, uint32_t n, uint16_t c)
+-{
+-    int32_t y0 = 0x7FFFFFFF, y1 = -0x7FFFFFFF, y;
+-    uint32_t i;
+-    for (i = 0; i < n; i++) {
+-        if (py[i] < y0) y0 = py[i];
+-        if (py[i] > y1) y1 = py[i];
+-    }
+-    y0 = y0 >> 4;
+-    y1 = (y1 + 15) >> 4;
+-    if (y0 < -cv_oy) y0 = -cv_oy;
+-    if (y1 > (int32_t)cv_h - cv_oy) y1 = (int32_t)cv_h - cv_oy;
+-    for (y = y0; y < y1; y++) {
+-        int32_t xs[8], m = 0, sy = y * 16 + 8, a, b;
+-        for (i = 0; i < n && m < 8; i++) {
+-            uint32_t j = (i + 1u) % n;
+-            if ((py[i] <= sy && py[j] > sy) || (py[j] <= sy && py[i] > sy))
+-                xs[m++] = px[i] + (sy - py[i]) * (px[j] - px[i]) / (py[j] - py[i]);
+-        }
+-        for (a = 1; a < m; a++)                     /* (a few points: insertion sort) */
+-            for (b = a; b > 0 && xs[b - 1] > xs[b]; b--) {
+-                int32_t t = xs[b]; xs[b] = xs[b - 1]; xs[b - 1] = t;
+-            }
+-        for (a = 0; a + 1 < m; a += 2)
+-            cv_rect((xs[a] + 8) >> 4, y, ((xs[a + 1] + 8) >> 4) - ((xs[a] + 8) >> 4), 1, c);
+-    }
+-}
+-/* a seven-segment digit, the unlit segments faintly there (an LCD) */
+-static void vis_seg(int32_t x, int32_t y, int32_t w, int32_t h, int32_t t, int ch, uint16_t c)
+-{
+-    static const uint8_t SEG[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};   /* gfedcba */
+-    uint32_t m = ch >= 0 && ch <= 9 ? SEG[ch] : 0u;
+-    int32_t hh = h / 2;
+-    uint16_t off = te_gray(RGB(18, 18, 21));
+-    cv_rect(x + t, y, w - 2 * t, t, m & 0x01 ? c : off);
+-    cv_rect(x + w - t, y + t, t, hh - t, m & 0x02 ? c : off);
+-    cv_rect(x + w - t, y + hh, t, hh - t, m & 0x04 ? c : off);
+-    cv_rect(x + t, y + h - t, w - 2 * t, t, m & 0x08 ? c : off);
+-    cv_rect(x, y + hh, t, hh - t, m & 0x10 ? c : off);
+-    cv_rect(x, y + t, t, hh - t, m & 0x20 ? c : off);
+-    cv_rect(x + t, y + hh - t / 2, w - 2 * t, t, m & 0x40 ? c : off);
+-}
+-
+-/* ---- the frame's data ---- */
+-/* beats since PLAY in 1/256 (stopped: a free count at the tempo, for what moves anyway) */
+-static uint32_t vis_beat_q8(void)
+-{
+-    if (song.playing)
+-        return clk_beat * 256u + clk_pos / (BEAT_U / 256u);
+-    return vs.free_q8;
+-}
+-static void vis_fft(void)
+-{
+-    uint32_t i, j = 0, bit, len;
+-    for (i = 0; i < VIS_FFT; i++) {                 /* Hann window */
+-        int32_t w = (32768 - icos(i * 2u)) >> 1;
+-        vis_re[i] = (int16_t)((vis_l[i] * w) >> 15);
+-        vis_im[i] = 0;
+-    }
+-    for (i = 1; i < VIS_FFT; i++) {                 /* bit reversal */
+-        for (bit = VIS_FFT >> 1; j & bit; bit >>= 1)
+-            j ^= bit;
+-        j ^= bit;
+-        if (i < j) {
+-            int16_t t = vis_re[i]; vis_re[i] = vis_re[j]; vis_re[j] = t;
+-        }
+-    }
+-    for (len = 2; len <= VIS_FFT; len <<= 1) {      /* radix 2, halved each stage (no overflow) */
+-        uint32_t half = len >> 1, k;
+-        for (i = 0; i < VIS_FFT; i += len)
+-            for (k = 0; k < half; k++) {
+-                uint32_t a = i + k, b = a + half, ix = k * (1024u / len);
+-                int32_t wr = icos(ix), wi = -isin(ix);
+-                int32_t tr = (vis_re[b] * wr - vis_im[b] * wi) >> 15, ti = (vis_re[b] * wi + vis_im[b] * wr) >> 15;
+-                int32_t ar = vis_re[a], ai = vis_im[a];
+-                vis_re[b] = (int16_t)((ar - tr) >> 1);
+-                vis_im[b] = (int16_t)((ai - ti) >> 1);
+-                vis_re[a] = (int16_t)((ar + tr) >> 1);
+-                vis_im[a] = (int16_t)((ai + ti) >> 1);
+-            }
+-    }
+-}
+-/* the 32 bands of the last FFT, 0..1000 (60 dB under a full-scale sine) */
+-static void vis_bands(int16_t *out)
+-{
+-    uint32_t k, i;
+-    for (k = 0; k < 32u; k++) {
+-        int32_t m = 0, lg = 0, v;
+-        for (i = VIS_EDGE[k]; i < VIS_EDGE[k + 1] && i < VIS_FFT / 2u; i++) {
+-            int32_t a = vis_re[i] < 0 ? -vis_re[i] : vis_re[i], b = vis_im[i] < 0 ? -vis_im[i] : vis_im[i];
+-            int32_t mag = a > b ? a + b / 2 : b + a / 2;
+-            if (mag > m)
+-                m = mag;
+-        }
+-        if (m < 2) {
+-            out[k] = 0;
+-            continue;
+-        }
+-        while ((m >> lg) > 1)
+-            lg++;
+-        v = lg * 8 + (((m << 3) >> lg) & 7);        /* a full-scale sine: ~104 */
+-        out[k] = (int16_t)clamp((v - 24) * 1000 / 80, 0, 1000);
+-    }
+-}
+-
+-static void vis_update(void)
+-{
+-    uint32_t i, w, hit, now = fm1_ms;
+-    int32_t pk[4], mpk = 0;
+-    /* the scope: the last 512 frames (left, right) */
+-    w = scope_w;
+-    for (i = 0; i < VIS_FFT; i++) {
+-        vis_l[i] = scope_buf[(w + i) & (SCOPE_N - 1u)];
+-        vis_r[i] = scope_bufr[(w + i) & (SCOPE_N - 1u)];
+-        if (vis_l[i] > mpk) mpk = vis_l[i];
+-        if (-vis_l[i] > mpk) mpk = -vis_l[i];
+-    }
+-    /* the tracks' peaks since the last look (as the TRACKS meters take them) and the notes that started */
+-    fm1_irq_off();
+-    for (i = 0; i < NPART; i++) {
+-        pk[i] = trk[i].peak;
+-        trk[i].peak = 0;
+-    }
+-    pk[3] = drums.peak;
+-    drums.peak = 0;
+-    hit = vis_hit;
+-    vis_hit = 0;
+-    if (vis_kick_hit) {
+-        vis_kick_hit = 0;
+-        vs.kick = 255;
+-    }
+-    fm1_irq_on();
+-    for (i = 0; i < 4u; i++) {
+-        int32_t v = trk_level(i) && !trk[i].p[P_MUTE] ? vis_lvl(pk[i]) : 0;   /* (as the TRACKS meters) */
+-        vs.lvl[i] = (int16_t)v;
+-        if ((hit >> i) & 1u) {
+-            vs.flash[i] = 8;
+-            vs.wn[i] = (uint8_t)(2u + vis_note[i] % 12u / 2u);
+-            if (vs.wamp[i] < 1000) vs.wamp[i] = 1000;
+-            if (vs.bh[i] < 8 * 256)                 /* BOUNCE: a kick, unless already high up */
+-                vs.bv[i] = (int16_t)(3 * 256 + 51 * (int32_t)i);
+-        } else if (vs.flash[i]) {
+-            vs.flash[i]--;
+-        }
+-        vs.wamp[i] = (int16_t)(vs.wamp[i] > v ? vs.wamp[i] - (vs.wamp[i] - v) / 6 - 4 : v);
+-        if (vs.wamp[i] < 0) vs.wamp[i] = 0;
+-        /* BOUNCE physics: gravity, a bounce off the floor */
+-        vs.bv[i] = (int16_t)(vs.bv[i] - 56);
+-        vs.bh[i] = (int16_t)clamp(vs.bh[i] + vs.bv[i], 0, 34 * 256);
+-        if (!vs.bh[i] && vs.bv[i] < 0)
+-            vs.bv[i] = (int16_t)(vs.bv[i] < -256 ? -vs.bv[i] * 35 / 100 : 0);
+-    }
+-    vs.lvl[4] = (int16_t)vis_lvl(mpk);
+-    vs.kick = (uint8_t)(vs.kick > 20 ? vs.kick - 20 : 0);
+-    /* the free beat count (stopped) */
+-    {
+-        uint32_t dt = now - vs.last_ms;
+-        vs.last_ms = now;
+-        if (dt > 200u) dt = 200u;
+-        vs.free_q8 += dt * (uint32_t)song.g[G_BPM] * 256u / 60000u;
+-    }
+-    vs.wph += 37u;
+-    vs.peak = mpk;
+-    {                                               /* the wave's scale follows the peak */
+-        int32_t target = mpk < 1600 ? 1600 : mpk;
+-        vs.scale += (target - vs.scale) / 5;
+-    }
+-    switch (vis_style) {
+-    case 1: case 2: {
+-        int16_t b[32];
+-        vis_fft();
+-        vis_bands(b);
+-        if (vis_style == 1) {
+-            for (i = 0; i < 32u; i++) {
+-                int32_t bar = vs.bar[i] - vs.bar[i] * 18 / 100;
+-                vs.bar[i] = (int16_t)(b[i] > bar ? b[i] : bar);
+-                if (vs.bar[i] >= vs.cap[i]) {
+-                    vs.cap[i] = vs.bar[i];
+-                    vs.capv[i] = 0;
+-                } else {
+-                    vs.capv[i] = (int16_t)(vs.capv[i] + 4);
+-                    vs.cap[i] = (int16_t)(vs.cap[i] > vs.capv[i] ? vs.cap[i] - vs.capv[i] : 0);
+-                }
+-            }
+-        } else {                                    /* spectrogram: the new row on top */
+-            for (i = VIS_SG_H - 1u; i; i--)            /* (no memmove here: row by row, from the bottom) */
+-                memcpy(vis_sg[i], vis_sg[i - 1u], VIS_SG_W);
+-            for (i = 0; i < VIS_SG_W; i++) {
+-                uint32_t p = i * 31u * 16u / (VIS_SG_W - 1u), k = p >> 4, f = p & 15u;
+-                int32_t v = k < 31u ? (b[k] * (int32_t)(16u - f) + b[k + 1u] * (int32_t)f) / 16 : b[31];
+-                vis_sg[0][i] = (uint8_t)(v * 255 / 1000);
+-            }
+-        }
+-        break;
+-    }
+-    case 3: {                                       /* Lissajous: L-R across, L+R up; three frames kept */
+-        int32_t m = 1;
+-        uint8_t (*p)[2];
+-        for (i = 0; i < VIS_FFT; i += 2u) {
+-            int32_t s = vis_l[i] + vis_r[i];
+-            if (s < 0) s = -s;
+-            if (s > m) m = s;
+-        }
+-        if (m < 3000) m = 3000;
+-        vs.ljscale += (m - vs.ljscale) / 5;
+-        if (vs.ljscale < 1) vs.ljscale = 1;
+-        vs.lj_n = (uint8_t)((vs.lj_n + 1u) % 3u);
+-        p = vis_lj[vs.lj_n];
+-        for (i = 0; i < 256u; i++) {
+-            int32_t l = vis_l[i * 2u], r = vis_r[i * 2u];
+-            p[i][0] = (uint8_t)clamp(120 + (l - r) * 170 / vs.ljscale, 0, 239);
+-            p[i][1] = (uint8_t)clamp(120 - (l + r) * 95 / vs.ljscale, 0, 239);
+-        }
+-        break;
+-    }
+-    case 4:                                         /* VU: fall 3 % a frame, peaks held a second */
+-        for (i = 0; i < 5u; i++) {
+-            int32_t v = vs.lvl[i];
+-            vs.vu[i] = (int16_t)(v > vs.vu[i] - 30 ? v : vs.vu[i] - 30);
+-            if (v >= vs.pk[i]) {
+-                vs.pk[i] = (int16_t)v;
+-                vs.pkt[i] = 0;
+-            } else if (++vs.pkt[i] > 30) {
+-                vs.pk[i] = (int16_t)(vs.pk[i] > 20 ? vs.pk[i] - 20 : 0);
+-            }
+-        }
+-        break;
+-    case 11:                                        /* SLOOP: the sail's bands and the dial fall slowly */
+-        for (i = 0; i < 5u; i++)
+-            vs.vu[i] = (int16_t)(vs.lvl[i] > vs.vu[i] - 30 ? vs.lvl[i] : vs.vu[i] - 30);
+-        break;
+-    default:
+-        break;
+-    }
+-}
+-
+-/* ---- the styles (each draws the whole screen; called once per band) ---- */
+-static void vis_scope(void)
+-{
+-    uint32_t i0 = 0, i;
+-    int32_t py = 0;
+-    for (i = 1; i + 240u < VIS_FFT; i++)            /* a rising zero crossing: the wave stands still */
+-        if (vis_l[i - 1u] < 0 && vis_l[i] >= 0) {
+-            i0 = i;
+-            break;
+-        }
+-    cv_rect(0, 120, 240, 1, C_LINE);
+-    for (i = 0; i < 240u; i += 40u)
+-        cv_rect((int32_t)i, 116, 1, 9, C_LINE);
+-    for (i = 0; i < 240u; i++) {
+-        int32_t y = 120 - vis_l[i0 + i] * 100 / (vs.scale ? vs.scale : 1);
+-        y = clamp(y, 2, 237);
+-        if (i) {
+-            cv_line((int32_t)i - 1, py - 1, (int32_t)i, y - 1, TE_DIM[0]);
+-            cv_line((int32_t)i - 1, py + 2, (int32_t)i, y + 2, TE_DIM[0]);
+-            vis_thick((int32_t)i - 1, py, (int32_t)i, y, TE_COL[0]);
+-        }
+-        py = y;
+-    }
+-}
+-static void vis_spectrum(void)
+-{
+-    uint32_t k;
+-    for (k = 0; k < 32u; k++) {
+-        int32_t x0 = 4 + (int32_t)k * 7, h = vs.bar[k] * 210 / 1000, y, cy = 232 - vs.cap[k] * 210 / 1000;
+-        for (y = 232; y > 232 - h; y -= 4)          /* LED segments */
+-            cv_rect(x0, y - 2, 5, 3, TE_COL[k / 8u]);
+-        cv_rect(x0, cy - 1, 5, 2, C_WHITE);
+-    }
+-}
+-static uint16_t vis_heat(uint32_t v)               /* 0..255: black, blue, green, yellow, white */
+-{
+-    static const uint16_t ST[5] = {RGB(0, 0, 0), RGB(40, 124, 255), RGB(30, 204, 112), RGB(255, 198, 24), RGB(255, 255, 255)};
+-    static const uint8_t AT[5] = {0, 77, 140, 204, 255};
+-    uint32_t k;
+-    v = (v + ((v * v) >> 8)) >> 1;                  /* (quiet parts a little darker: about v^1.4) */
+-    for (k = 1; k < 5u && v > AT[k]; k++)
+-        ;
+-    if (k >= 5u)
+-        return ST[4];
+-    return mix565(ST[k - 1u], ST[k], (int32_t)((v - AT[k - 1u]) * 256u / (AT[k] - AT[k - 1u])));
+-}
+-static void vis_spectrogram(void)
+-{
+-    uint32_t r, c;
+-    for (r = 0; r < VIS_SG_H; r++) {
+-        int32_t y = 24 + (int32_t)r * 3;
+-        if (y + 3 <= -cv_oy || y >= (int32_t)cv_h - cv_oy)
+-            continue;
+-        for (c = 0; c < VIS_SG_W; c++)
+-            if (vis_sg[r][c] > 8u)
+-                cv_rect((int32_t)c * 5, y, 5, 3, vis_heat(vis_sg[r][c]));
+-    }
+-    cv_text(2, 2, &FONT_S, "40", C_DIM);
+-    cv_text(30, 2, &FONT_S, "200", C_DIM);
+-    cv_text(132, 2, &FONT_S, "1k", C_DIM);
+-    cv_text(196, 2, &FONT_S, "4k", C_DIM);
+-}
+-static void vis_lissajous(void)
+-{
+-    uint32_t f, i;
+-    static const uint16_t COLS[3] = {RGB(10, 66, 38), RGB(20, 136, 76), RGB(30, 204, 112)};
+-    cv_rect(120, 30, 1, 180, C_LINE);
+-    cv_rect(30, 120, 180, 1, C_LINE);
+-    for (f = 0; f < 3u; f++) {                      /* the oldest first, dimmest */
+-        const uint8_t (*p)[2] = vis_lj[(vs.lj_n + 1u + f) % 3u];
+-        for (i = 0; i < 256u; i++)
+-            cv_pset(p[i][0], p[i][1], COLS[f]);
+-    }
+-    cv_text(116, 4, &FONT_S, "M", C_DIM);
+-    cv_text(6, 112, &FONT_S, "L", C_DIM);
+-    cv_text(226, 112, &FONT_S, "R", C_DIM);
+-}
+-static void vis_meters(void)
+-{
+-    uint32_t i, k;
+-    for (i = 0; i < 5u; i++) {
+-        int32_t x0 = 10 + (int32_t)i * 46, on = vs.vu[i] * 24 / 1000, pk = vs.pk[i] * 24 / 1000;
+-        uint16_t c = i < 4u ? TE_COL[i] : C_WHITE;
+-        char lab[2] = {(char)(i < 4u ? '1' + i : 'M'), 0};
+-        for (k = 0; k < 24u; k++) {
+-            int32_t y = 206 - (int32_t)k * 8;
+-            uint16_t col = (int32_t)k < on ? (k < 18u ? c : k < 22u ? TE_COL[2] : RGB(255, 44, 52)) : TE_G1;
+-            if ((int32_t)k == pk && pk > 0)
+-                col = C_WHITE;
+-            cv_rect(x0, y - 5, 35, 6, col);
+-        }
+-        cv_text(x0 + 13, 216, &FONT_S, lab, c);
+-    }
+-}
+-static void vis_ring(void)
+-{
+-    int32_t k = vs.kick, r0 = 52 + k * 18 / 255, rc = r0 * 6 / 10, sc = vs.peak > vs.scale ? vs.peak : vs.scale;
+-    int32_t px = 0, py = 0, i;
+-    vis_ellipse(120, 120, rc, rc, RGB(40 + 140 * k / 255, 14 + 50 * k / 255, 4));
+-    for (i = 0; i <= 180; i++) {                    /* the wave round the ring, 2 degrees a point */
+-        uint32_t a = (uint32_t)(i % 180) * 1024u / 180u, j = 20u + (uint32_t)(i % 180) * 2u;
+-        int32_t s = (vis_l[j - 2u] + vis_l[j - 1u] + vis_l[j] + vis_l[j + 1u] + vis_l[j + 2u]) / 5;
+-        int32_t rr = r0 + s * 20 / (sc > 1600 ? sc : 1600), x = 120 + ((icos(a) * rr) >> 15), y = 120 + ((isin(a) * rr) >> 15);
+-        if (i) {
+-            cv_line(px, py - 1, x, y - 1, RGB(120, 40, 10));
+-            cv_line(px, py + 2, x, y + 2, RGB(120, 40, 10));
+-            vis_thick(px, py, x, y, TE_COL[3]);
+-        }
+-        px = x, py = y;
+-    }
+-}
+-static void vis_tape(void)
+-{
+-    uint32_t bq = vis_beat_q8(), s;
+-    int32_t prog = (int32_t)((song.playing ? clk_beat * 256u + clk_pos / (BEAT_U / 256u) : 0u) % (118u * 256u)) * 1000 /
+-                   (118 * 256);                     /* the tape runs one reel to the other in a minute or so */
+-    char b[12];
+-    for (s = 0; s < 2u; s++) {
+-        int32_t cx = s ? 176 : 64, fill = s ? prog : 1000 - prog, rr = 26 + fill * 22 / 1000, k;
+-        vis_ellipse(cx, 110, rr, rr, te_gray(RGB(40, 40, 46)));
+-        vis_circle(cx, 110, 22, C_WHITE);
+-        vis_circle(cx, 110, 21, C_WHITE);
+-        for (k = 0; k < 3; k++) {                   /* three spokes, a quarter turn a beat (playing) */
+-            uint32_t a = (song.playing ? bq : 0u) + (uint32_t)k * 341u;
+-            vis_thick(cx, 110, cx + ((icos(a) * 20) >> 15), 110 + ((isin(a) * 20) >> 15), C_WHITE);
+-        }
+-        vis_ellipse(cx, 110, 5, 5, TE_COL[3]);
+-    }
+-    cv_line(60, 158, 120, 196, C_DIM);
+-    cv_line(120, 196, 180, 158, C_DIM);
+-    cv_rect(104, 190, 33, 17, TE_COL[3]);           /* the head, the level passing it */
+-    for (s = 0; s < 9u; s++) {
+-        int32_t d = (int32_t)s - 4, h = vs.lvl[4] * 30 * (5 - (d < 0 ? -d : d)) / 5000;
+-        cv_rect(84 + (int32_t)s * 8, 186 - h, 5, h, s == 4u ? TE_COL[3] : C_HI);
+-    }
+-    s = song.playing ? clk_beat : 0u;
+-    b[0] = (char)('0' + (s / 4u + 1u) / 100u % 10u);
+-    b[1] = (char)('0' + (s / 4u + 1u) / 10u % 10u);
+-    b[2] = (char)('0' + (s / 4u + 1u) % 10u);
+-    b[3] = '.';
+-    b[4] = (char)('1' + s % 4u);
+-    b[5] = 0;
+-    cv_text(8, 24, &FONT_S, b, C_WHITE);
+-    fmt_int(b, song.g[G_BPM]);
+-    cv_text(232 - text_w(&FONT_S, b), 24, &FONT_S, b, TE_COL[3]);
+-    cv_text(8, 220, &FONT_S, "tape", C_DIM);
+-}
+-static void vis_lcd(void)
+-{
+-    uint32_t bpm = (uint32_t)song.g[G_BPM], beat = song.playing ? clk_beat : 0u, bar = beat / 4u + 1u, k, i;
+-    vis_seg(18, 30, 44, 76, 7, bpm >= 100u ? (int)(bpm / 100u) : -1, C_WHITE);
+-    vis_seg(74, 30, 44, 76, 7, (int)(bpm / 10u % 10u), C_WHITE);
+-    vis_seg(130, 30, 44, 76, 7, (int)(bpm % 10u), C_WHITE);
+-    cv_text(190, 90, &FONT_S, "bpm", C_DIM);
+-    vis_seg(18, 124, 26, 46, 5, bar >= 10u ? (int)(bar / 10u % 10u) : -1, TE_COL[3]);
+-    vis_seg(52, 124, 26, 46, 5, (int)(bar % 10u), TE_COL[3]);
+-    cv_rect(88, 164, 5, 6, TE_COL[3]);
+-    vis_seg(100, 124, 26, 46, 5, (int)(beat % 4u + 1u), TE_COL[3]);
+-    for (k = 0; k < 4u; k++)
+-        vis_ellipse(154 + (int32_t)k * 22, 144, 8, 8, song.playing && beat % 4u == k ? TE_COL[3] : te_gray(RGB(40, 40, 46)));
+-    for (i = 0; i < 4u; i++)
+-        for (k = 0; k < 14u; k++)
+-            cv_rect(18 + (int32_t)k * 15, 186 + (int32_t)i * 12, 13, 9,
+-                    (int32_t)k < vs.lvl[i] * 14 / 1000 + (vs.lvl[i] > 0) ? TE_COL[i] : te_gray(RGB(30, 30, 34)));
+-}
+-static void vis_bounce(void)
+-{
+-    uint32_t i;
+-    for (i = 0; i < 4u; i++) {
+-        int32_t x = 36 + (int32_t)i * 56, h = vs.bh[i], y = 196 - h * 45 / 2560, sh = 16 - h / 512;
+-        int32_t sq = h < 512 && vs.bv[i] < 0 ? 4 : 0;   /* squashed as it lands */
+-        vis_ellipse(x, 205, sh < 4 ? 4 : sh, 3, te_gray(RGB(30, 30, 34)));
+-        vis_ellipse(x, y, 16 + sq, 16 - sq, TE_COL[i]);
+-        {
+-            char lab[2] = {(char)('1' + i), 0};
+-            cv_text(x - 4, 220, &FONT_S, lab, TE_COL[i]);
+-        }
+-    }
+-    cv_rect(8, 212, 224, 2, C_LINE);
+-}
+-static void vis_orbit(void)
+-{
+-    static const uint8_t RAD[4] = {42, 62, 82, 102}, PER[4] = {1, 2, 4, 8};
+-    uint32_t bq = vis_beat_q8(), i, k;
+-    int32_t rs = 14 + vs.lvl[4] * 22 / 1000;
+-    for (i = 0; i < 4u; i++) {
+-        uint32_t a = (bq * 4u / PER[i]) - 256u;     /* a turn = 1024: per beats, from the top */
+-        int32_t pr = 4 + vs.lvl[i] * 8 / 1000;
+-        vis_circle(120, 120, RAD[i], te_gray(RGB(36, 36, 42)));
+-        for (k = 1; k < 7u; k++) {                  /* its trail */
+-            uint32_t ak = a - k * 13u;
+-            vis_ellipse(120 + ((icos(ak) * RAD[i]) >> 15), 120 + ((isin(ak) * RAD[i]) >> 15), 2, 2,
+-                        mix565(TE_COL[i], 0, (int32_t)(60u + k * 196u / 7u)));
+-        }
+-        vis_ellipse(120 + ((icos(a) * RAD[i]) >> 15), 120 + ((isin(a) * RAD[i]) >> 15), pr, pr, TE_COL[i]);
+-    }
+-    vis_ellipse(120, 120, rs, rs, C_WHITE);
+-}
+-static void vis_wires(void)
+-{
+-    uint32_t i, x;
+-    for (i = 0; i < 4u; i++) {
+-        int32_t y0 = 40 + (int32_t)i * 52, amp = vs.wamp[i] * 22 / 1000, py = y0;
+-        char lab[2] = {(char)('1' + i), 0};
+-        for (x = 0; x < 240u; x += 2u) {           /* a standing wave: the string's shape x its swing */
+-            uint32_t a = x * 512u / 240u, cyc = i == 3u ? 8u : vs.wn[i] ? vs.wn[i] : 2u;   /* sin(pi x / L) */
+-            int32_t env = isin(a), wv = isin(x * cyc * 1024u / 240u + vs.wph * (3u + i));
+-            int32_t y = y0 - (((env * wv) >> 15) * amp >> 15);
+-            if (x)
+-                vis_thick((int32_t)x - 2, py, (int32_t)x, y, TE_COL[i]);
+-            py = y;
+-        }
+-        vis_ellipse(4, y0, 4, 4, C_WHITE);
+-        vis_ellipse(236, y0, 4, 4, C_WHITE);
+-        cv_text(10, y0 - 22, &FONT_S, lab, TE_COL[i]);
+-    }
+-}
+-/* the logo (tools/gen_logo.py at 0.86, centred on 120, 112), alive: the dial is the master, the sail's four
+- * bands the tracks (growing with their level, flashing on a note), the boat rocks on the master's wave */
+-static void vis_sloop(void)
+-{
+-    static const int16_t BAND[4][4] = {{691, 1035, 1659, 1938}, {1118, 1462, 2006, 2285}, {1544, 1888, 2353, 2632},
+-                                       {1971, 2315, 2700, 2980}};   /* y0, y1, x right at y0, at y1 (1/16 px) */
+-    static const uint16_t DIMC[4] = {RGB(9, 27, 56), RGB(7, 45, 25), RGB(56, 44, 5), RGB(56, 22, 6)};
+-    uint32_t bq = vis_beat_q8(), i;
+-    int32_t ang = (isin(bq) * 11) >> 15;            /* +-4 degrees (1024 a turn), a sway every four beats */
+-    int32_t sn = isin((uint32_t)ang), cs = icos((uint32_t)ang);
+-    int32_t px[4], py[4], x, sc = vs.scale > 1600 ? vs.scale : 1600, end;
+-#define ROT(X, Y, I) do { int32_t dx_ = (X) - 120 * 16, dy_ = (Y) - 170 * 16;                       \
+-        px[I] = 120 * 16 + ((dx_ * cs - dy_ * sn) >> 15); py[I] = 170 * 16 + ((dx_ * sn + dy_ * cs) >> 15); } while (0)
+-    /* the dial: 270 degrees, lit to the master's level */
+-    end = vs.vu[4] * 768 / 1000;
+-    for (x = 0; x <= 768; x += 6) {
+-        uint32_t a = (uint32_t)(384 + x) & 1023u;
+-        vis_ellipse(120 + ((icos(a) * 99) >> 15), 112 + ((isin(a) * 99) >> 15), 5, 5, x <= end && vs.vu[4] ? C_WHITE : te_gray(RGB(40, 40, 46)));
+-    }
+-    /* the mast */
+-    ROT(1443, 627, 0); ROT(1571, 627, 1); ROT(1571, 2507, 2); ROT(1443, 2507, 3);
+-    vis_poly(px, py, 4, C_WHITE);
+-    /* the sail: each band dim, then lit to its track's level */
+-    for (i = 0; i < 4u; i++) {
+-        int32_t g = 256 * (250 + 750 * vs.vu[i] / 1000) / 1000, xr0 = 1659 + (BAND[i][2] - 1659) * g / 256,
+-                xr1 = 1659 + (BAND[i][3] - 1659) * g / 256;
+-        uint16_t col = vs.flash[i] ? mix565(TE_COL[i], C_WHITE, vs.flash[i] * 13) : TE_COL[i];
+-        ROT(1659, BAND[i][0], 0); ROT(BAND[i][2], BAND[i][0], 1); ROT(BAND[i][3], BAND[i][1], 2); ROT(1659, BAND[i][1], 3);
+-        vis_poly(px, py, 4, DIMC[i]);
+-        ROT(1659, BAND[i][0], 0); ROT(xr0, BAND[i][0], 1); ROT(xr1, BAND[i][1], 2); ROT(1659, BAND[i][1], 3);
+-        vis_poly(px, py, 4, col);
+-    }
+-    /* the hull */
+-    ROT(62 * 16, 2635, 0); ROT(178 * 16, 2635, 1); ROT(170 * 16, 2811, 2); ROT(70 * 16, 2811, 3);
+-    vis_poly(px, py, 4, C_WHITE);
+-#undef ROT
+-    /* the sea: the master's wave */
+-    for (x = 0; x < 240; x++) {
+-        int32_t s = x ? (vis_l[x - 1] + 2 * vis_l[x] + vis_l[x + 1]) / 4 : vis_l[0];   /* (smoothed: a sea, not a hiss) */
+-        int32_t y = 182 + s * 5 / sc + ((isin((uint32_t)(x * 9) + bq) * 3) >> 15);
+-        cv_rect(x, y, 1, 240 - y, RGB(12, 34, 76));
+-        cv_rect(x, y, 1, 2, TE_COL[0]);
+-    }
+-}
+-
+-/* the visualiser, every other frame: the update, then both bands */
+-static void vis_draw(void)
+-{
+-    uint32_t pass;
+-    if (!vis_shown_last || ui.force) {
+-        vis_shown_last = 1;
+-        lcd_fill(0, 0, 240, 240, C_BLACK);
+-    } else if (ui.frame & 1u) {
+-        return;
+-    }
+-    vis_update();
+-    for (pass = 0; pass < 2u; pass++) {
+-        cv_begin(240, 120, C_BLACK);
+-        cv_oy = -(int32_t)(pass * 120u);
+-        switch (vis_style % VIS_N) {
+-        case 0: vis_scope(); break;
+-        case 1: vis_spectrum(); break;
+-        case 2: vis_spectrogram(); break;
+-        case 3: vis_lissajous(); break;
+-        case 4: vis_meters(); break;
+-        case 5: vis_ring(); break;
+-        case 6: vis_tape(); break;
+-        case 7: vis_lcd(); break;
+-        case 8: vis_bounce(); break;
+-        case 9: vis_orbit(); break;
+-        case 10: vis_wires(); break;
+-        default: vis_sloop(); break;
+-        }
+-        if (!pass && (vis_name_t || ui.msg_t)) {    /* the style's name a second (or a message) */
+-            char n[8];
+-            const char *s = ui.msg_t ? ui.msg : VIS_NAME[vis_style % VIS_N];
+-            cv_rect(0, 0, 240, 20, C_BLACK);
+-            cv_text(120 - text_w(&FONT_S, s) / 2, 2, &FONT_S, s, C_WHITE);
+-            if (!ui.msg_t) {
+-                fmt_int(n, (int32_t)(vis_style % VIS_N) + 1);
+-                str_cpy(n + str_len(n), "/12", 4);
+-                cv_text(4, 2, &FONT_S, n, C_DIM);
+-            }
+-        }
+-        cv_oy = 0;
+-        cv_blit(0, pass * 120u);
+-    }
+-    if (vis_name_t)
+-        vis_name_t--;
+-}
+-/* SELECT on the visualiser: the next / previous style (round) */
+-static void vis_select(int32_t s)
+-{
+-    vis_style = (uint8_t)((vis_style + (s > 0 ? 1u : VIS_N - 1u)) % VIS_N);
+-    vis_name_t = 30;
+-    ui.force = 1;
+-    settings_later = 1;                                 /* (kept with the settings, once stopped) */
+-}
+diff --git a/firmware/src/usb.c b/firmware/src/usb.c
+index d9a0db8..c377d0a 100644
+--- a/firmware/src/usb.c
++++ b/firmware/src/usb.c
+@@ -161,9 +161,23 @@ static uint32_t midi_in_q[MQ], midi_out_q[MQ];
+ static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
+ static volatile uint8_t midi_in_lost;               /* (2.8.3) a note message did not fit: seq.c ends the MIDI notes held
+                                                      * (a lost note-off must not leave a note stuck; after Melodee 1.5) */
++#ifndef FELUCCA_USB_HOST
++#define FELUCCA_USB_HOST 0
++#endif
++#ifdef FELUCCA_LOADER                      /* the update loader is always a device */
++#undef FELUCCA_USB_HOST
++#define FELUCCA_USB_HOST 0
++#endif
++#if FELUCCA_USB_HOST
++static volatile uint32_t midi_links;       /* counts host connections (usb_host.c) */
++static int usb_midi_out_ready(void);
++#define MIDI_OUT_READY() usb_midi_out_ready()
++#else
++#define MIDI_OUT_READY() usb.config
++#endif
+ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
+ {
+-    if (usb.config && mo_w - mo_r < MQ) {
++    if (MIDI_OUT_READY() && mo_w - mo_r < MQ) {
+         midi_out_q[mo_w % MQ] = pkt;
+         RING_PUBLISH();
+         mo_w++;
+@@ -856,6 +870,28 @@ static int ep1_take(const uint8_t *b, uint32_t n)
+     return 1;
+ }
+ 
++#if FELUCCA_USB_HOST
++/* one event from the attached device into the MIDI ring (cable 0: source USB) */
++static void midi_enqueue(uint32_t pkt, uint32_t source)
++{
++    (void)source;
++    if (mi_w - mi_r < MQ) {
++        midi_in_q[mi_w % MQ] = pkt;
++        RING_PUBLISH();
++        mi_w++;
++    } else {
++        midi_in_lost = 1;
++    }
++}
++#include "usb_host.c"
++static int usb_midi_out_ready(void)
++{
++    if (uh.on)
++        return uh.run && uh.out_mps;
++    return usb.config;
++}
++#endif
++
+ static void ep1_rx(void)                                /* leaves the packet (NAK) while the ring is too full */
+ {
+     uint32_t csr, n;
+@@ -1234,6 +1270,13 @@ static void uac_service(void)
+ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
+ {
+     uint32_t iu, it, ir;
++#if FELUCCA_USB_HOST
++    if (uh.on) {
++        if (uh.run)
++            uh_poll();
++        return;
++    }
++#endif
+     if (!usb.up)
+         return;
+     if (fm1_usb_sof_take()) {                           /* SOF pending: not a reliable "host is there", */
+@@ -1347,6 +1390,10 @@ static void usb_start(void)                             /* boot, or main-loop re
+ static void usb_retry(uint32_t now_ms)
+ {
+     static uint32_t t;
++#if FELUCCA_USB_HOST
++    if (uh.on)
++        return;
++#endif
+     if (usb.up || usb.detached || now_ms - t < 1000u)
+         return;
+     t = now_ms;
+@@ -1358,5 +1405,10 @@ static void usb_detach(void)
+ {
+     usb.detached = 1;
+     usb.up = 0;
++#if FELUCCA_USB_HOST
++    if (uh.on)
++        uh_session_end();
++    uh.want = uh.on = 0;
++#endif
+     fm1_usb_off();
+ }
+diff --git a/firmware/src/usb_host.c b/firmware/src/usb_host.c
+new file mode 100644
+index 0000000..3996042
+--- /dev/null
++++ b/firmware/src/usb_host.c
+@@ -0,0 +1,729 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * From felucca-bsp as published with InfeKt-FM1 1.32.2 (chip/usb_host.c), adapted for SLOOP.
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++ * Copyright (C) 2026 Adrien Tibi (Recursive Field Instruments)
++ * Ported from Melodee; source revisions and MPL permission: see NOTICE. */
++/* USB MIDI host on USB0 (FELUCCA_USB_HOST), included by usb.c after the SIE helpers and ep1_take.
++ *
++ * The port is either the computer-facing device (usb.c) or, when usb_host_switch(1) is called, the host of a class
++ * compliant USB-MIDI controller, alone or behind a hub. The initial state is always device mode, so
++ * the update paths always work. Switching happens in the main loop (usb_host_task); usb.up is 0 while the port is a host.
++ *
++ *   main loop (usb_host_task)   waits for a device, resets the bus, and enumerates it with blocking EP0 transfers
++ *                         (hub: powers the ports, resets those with something on them, and tries each device
++ *                         until one has a USB-MIDI streaming interface). Failed direct probes wait for unplug;
++ *                         idle hubs are polled for downstream connection changes. The ISR does nothing until uh.run.
++ *   TIMER5 (uh_poll)      once uh.run is 1 the SIE is the ISR's alone: optional IN and OUT endpoints share host
++ *                         EP1 in separate directions. IN is asked for a packet (ReqPkt), read when RxPktRdy, and its channel / clock events
++ *                         go to the same ring as USB and TRS MIDI (source 1). A stall or a run of errors sets
++ *                         uh.fault; the main loop then resets the bus and looks for a device again.
++ *
++ * Register sequences follow the AC79 SDK's USB0 host code (usb_h_sie_init, usb_h_chirp_and_reset, usb0_h_ep_read,
++ * usb_ctlXfer): EP0 data moves through ep0buf / EP0_CNT as in the device driver, the target is FADDR (USB0 has no
++ * per-endpoint function address), RXMAXP is 0xFF as everywhere in this firmware. Not driven: VBUS (the port
++ * needs outside power, e.g. a powered hub), low-speed devices. OUT drains the existing MIDI output queue only
++ * after the target ACKs; no SysEx/editor traffic is sent to attached devices.
++ * Host OUT has SIE-model coverage; physical validation of this port is pending: see docs/USB_HOST.md. */
++#if FELUCCA_USB_HOST
++#include "usb_host_desc.h"
++
++enum { S_DEVCTL = 15, S_TXTYPE = 24, S_TXINTERVAL = 25, S_RXTYPE = 26, S_RXINTERVAL = 27 };
++enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LOW, UH_MSG_LOST };
++#define UH_FIRST_ADDR 1u
++#define UH_MAX_ERRORS 16u
++#if !defined(UH_COLD) && defined(__clang__)
++#define UH_COLD __attribute__((minsize))   /* (1.19.57) the main loop's attach and its bookkeeping: cold, smallest
++                                         * code; the 2 kHz poll (uh_poll, uh_track, uh_tx_poll) stays at the unit's -Os */
++#elif !defined(UH_COLD)
++#define UH_COLD                          /* (gcc, the unit tests: no such attribute) */
++#endif
++
++/* FELUCCA_USB_HOST_RAM: where the host's state and the configuration buffer live (default: .bss; a firmware with no
++ * room there gives a section, e.g. fm1-base's PLAT_HIRAM; the CPU alone reads and writes them). FELUCCA_USB_HOST_RX_EP1:
++ * the IN endpoint's DMA buffer is the device's EP1 OUT buffer (ep1rx, the same size and alignment: the device side
++ * never runs while the port is a host, and usb_start points EP1 back at it) instead of a buffer of its own. */
++#ifndef FELUCCA_USB_HOST_RAM
++#define FELUCCA_USB_HOST_RAM
++#endif
++#if FELUCCA_USB_HOST_RX_EP1
++#define uh_rx ep1rx
++#else
++static uint8_t uh_rx[64 + 4] __attribute__((aligned(4)));
++#endif
++static uint8_t uh_cfg[320] FELUCCA_USB_HOST_RAM;            /* a configuration, cut short if longer */
++static struct {
++    uint8_t want;                                       /* requested mode (main loop) */
++    uint8_t on;                                         /* the port is a host */
++    volatile uint8_t run;                               /* TIMER5 owns the active MIDI endpoints */
++    volatile uint8_t fault;                             /* TIMER5 -> main loop: reset the bus and look again */
++    uint8_t seen, next_addr, dev, tried;
++    uint8_t hub_addr, hub_mps, hub_ports, hub_poll_port;
++    uint8_t in_ep, out_mps, tx_count, tx_errors, line_idle;
++    uint8_t msg;                                        /* one UH_MSG_* for the application */
++    volatile uint8_t errors;
++    uint32_t t_ms, retry_ms;
++    uint32_t tx_ms, hub_poll_ms;
++    volatile uint32_t pkts, events;
++} uh FELUCCA_USB_HOST_RAM;
++
++/* (fm1-base 1.19.57) what the last attach reached, for a support photo: the step now and the deepest one reached
++ * (UHS_*), the last EP0 error (-1 no answer, -2 stall, -3 500 ms timeout) and the step it came at, the bus resets of
++ * the last attach and whether a hub sat behind the hub. The main loop writes it, usb_host_info reads it */
++enum { UHS_OFF, UHS_WAIT, UHS_SEEN, UHS_RESET, UHS_DESC8, UHS_ADDR, UHS_CFG9, UHS_CFG, UHS_HUB, UHS_HUBPWR, UHS_HUBPORT,
++       UHS_SETCFG, UHS_SETIF, UHS_RUN, UHS_TRIED, UHS_LOW };
++static struct {
++    uint8_t step, maxstep, err_step, tries, hubhub;
++    int8_t last_err;
++} uhd FELUCCA_USB_HOST_RAM;
++static UH_COLD void uhd_step(uint32_t s)
++{
++    uhd.step = (uint8_t)s;
++    if (s < UHS_TRIED && s > uhd.maxstep) uhd.maxstep = (uint8_t)s;
++}
++/* bits 0-3 the step now, 4-7 the deepest step of this session, 8-15 the last EP0 error (int8), 16-19 its step,
++ * 20-22 the bus resets of the last attach, 23 a hub behind the hub */
++static UH_COLD uint32_t usb_host_info(void)
++{
++    return (uint32_t)uhd.step | (uint32_t)uhd.maxstep << 4 | (uint32_t)(uint8_t)uhd.last_err << 8 |
++           (uint32_t)(uhd.err_step & 15u) << 16 | (uint32_t)(uhd.tries & 7u) << 20 | (uint32_t)(uhd.hubhub & 1u) << 23;
++}
++
++/* (fm1-base 1.19.57) FELUCCA_USB_HOST_RELEASE: the BSP releases what a session's input holds itself. The poll
++ * (uh_poll) notes each note on / off and each sustain pedal as it queues them; when the session ends (unplugged, a
++ * fault, host mode off: uh_session_end) the main loop queues a note-off (velocity 0) for every note still held and a
++ * pedal up for every pedal down, as the device's own input (USB, after what it sent before), a few at a time while the
++ * ring has room for the other inputs. The application then needs no owner tracking of its own in its input path
++ * (midi_usb_lost is still set). Not told apart: a note the keys or the TRS jack hold as well is let go too. */
++#ifndef FELUCCA_USB_HOST_RELEASE
++#define FELUCCA_USB_HOST_RELEASE 0
++#endif
++#if FELUCCA_USB_HOST_RELEASE
++#ifndef UH_LOCK
++#define UH_LOCK() irq_save()                            /* (the main loop's queueing against the poll's) */
++#define UH_UNLOCK(f) irq_restore(f)
++#endif
++#define UH_REL_N 65u                                    /* the 64 words of notes, then the pedals */
++static struct {
++    uint32_t held[16][4];                               /* note n of channel c: bit n & 31 of held[c][n >> 5] */
++    uint16_t ped;                                       /* the sustain pedal down, a bit a channel */
++    uint8_t ri;                                         /* the next word to let go (UH_REL_N: nothing pending) */
++} uhn FELUCCA_USB_HOST_RAM;
++static void uh_track(uint32_t p)                        /* TIMER5: an event the session's input queued */
++{
++    const uint32_t st = p >> 8 & 0xFFu, c = st & 15u, d1 = p >> 16 & 127u, d2 = p >> 24 & 127u;
++    uint32_t *const w = &uhn.held[c][d1 >> 5];
++    const uint32_t b = 1u << (d1 & 31u);
++    if ((st & 0xF0u) == 0x90u && d2)
++        *w |= b;
++    else if ((st & 0xF0u) == 0x80u || (st & 0xF0u) == 0x90u)
++        *w &= ~b;
++    else if ((st & 0xF0u) == 0xB0u && d1 == 64u)
++        uhn.ped = (uint16_t)(d2 >= 64u ? uhn.ped | 1u << c : uhn.ped & ~(1u << c));
++}
++static UH_COLD void uh_release(void)                            /* main loop: what an ended session held, let go */
++{
++    uint32_t f;
++    if (uhn.ri >= UH_REL_N)
++        return;
++    f = UH_LOCK();
++    while (uhn.ri < UH_REL_N && mi_w - mi_r < MQ / 2u && !midi_in_overflow) {   /* (half the ring left to the others) */
++        uint32_t *const w = uhn.ri < 64u ? &uhn.held[uhn.ri >> 2][uhn.ri & 3u] : 0;
++        const uint32_t x = w ? *w : uhn.ped;
++        if (!x) {
++            uhn.ri++;
++            continue;
++        }
++        {
++            const uint32_t k = (uint32_t)__builtin_ctz(x);
++            if (w) {
++                *w = x & (x - 1u);
++                midi_enqueue(0x08u | (0x80u | uhn.ri >> 2) << 8 | ((uhn.ri & 3u) << 5 | k) << 16, 1u);   /* (a note-off,
++                                                         * velocity 0) */
++            } else {
++                uhn.ped = (uint16_t)(x & (x - 1u));
++                midi_enqueue(0x0Bu | (0xB0u | k) << 8 | 64u << 16, 1u);   /* (the pedal up) */
++            }
++        }
++    }
++    UH_UNLOCK(f);
++}
++#endif
++
++/* Main-loop request only. usb_host_task performs the actual mode transition. */
++static void usb_host_switch(uint32_t on) { if (!usb.detached) uh.want = on != 0; }
++static uint32_t usb_host_active(void) { return uh.on; }
++static uint32_t usb_host_connected(void) { return uh.run; }
++static UH_COLD uint32_t usb_host_message(void)
++{
++    uint32_t msg = uh.msg;
++    uh.msg = UH_MSG_NONE;
++    return msg;
++}
++
++/* ------------------------------------------------ main loop: control --- */
++static UH_COLD void uh_wait(uint32_t ms)                        /* main loop only */
++{
++    uint32_t t = fm1_ms;
++    while (fm1_ms - t < ms)
++        fm1_wdt_feed();
++}
++
++/* CSR0 (host) until want_set bits are all set and want_clr are all clear: >= 0 the CSR0, < 0 a stall / error / timeout */
++static UH_COLD int uh_csr0(uint32_t want_set, uint32_t want_clr)
++{
++    uint32_t t = fm1_ms, v;
++    for (;;) {
++        v = sie_rd(S_CSR0);
++        if (v & 0x04u) {                                /* RxStall */
++            sie_wr(S_CSR0, 0);
++            return -2;
++        }
++        if (v & 0x10u) {                                /* Error: no answer */
++            sie_wr(S_CSR0, 0);
++            return -1;
++        }
++        if ((v & want_set) == want_set && !(v & want_clr))
++            return (int)v;
++        if (fm1_ms - t > 500u)
++            return -3;
++        fm1_wdt_feed();
++    }
++}
++
++/* One control transfer to `addr`: SETUP, the IN data stage if any, the status stage. Bytes read, or < 0.
++ * Only requests without an OUT data stage (every one used here). */
++static int uh_ctl0(uint8_t addr, uint8_t rt, uint8_t rq, uint16_t val, uint16_t idx, uint16_t len, uint8_t *out,
++                   uint8_t mps);
++static UH_COLD int uh_ctl(uint8_t addr, uint8_t rt, uint8_t rq, uint16_t val, uint16_t idx, uint16_t len, uint8_t *out,
++                  uint8_t mps)                          /* (uh_ctl0, its last error kept: uhd) */
++{
++    const int r = uh_ctl0(addr, rt, rq, val, idx, len, out, mps);
++    if (r < 0) {
++        uhd.last_err = (int8_t)r;
++        uhd.err_step = uhd.step;
++    }
++    return r;
++}
++static UH_COLD int uh_ctl0(uint8_t addr, uint8_t rt, uint8_t rq, uint16_t val, uint16_t idx, uint16_t len, uint8_t *out,
++                   uint8_t mps)
++{
++    uint32_t got = 0, n, i;
++    int r;
++    sie_wr(S_FADDR, addr);
++    sie_wr(S_INDEX, 0);
++    ep0buf[0] = rt;
++    ep0buf[1] = rq;
++    ep0buf[2] = (uint8_t)val;
++    ep0buf[3] = (uint8_t)(val >> 8);
++    ep0buf[4] = (uint8_t)idx;
++    ep0buf[5] = (uint8_t)(idx >> 8);
++    ep0buf[6] = (uint8_t)len;
++    ep0buf[7] = (uint8_t)(len >> 8);
++    fm1_usb_ep0_send(ep0buf, 8);
++    sie_wr(S_CSR0, 0x0Au);                              /* SetupPkt | TxPktRdy */
++    r = uh_csr0(0, 0x02u);
++    if (r < 0)
++        return r;
++    if (len && (rt & 0x80u)) {
++        while (got < len) {
++            sie_wr(S_CSR0, 0x20u);                      /* ReqPkt */
++            r = uh_csr0(0x01u, 0);
++            if (r < 0)
++                return r;
++            n = sie_rd(S_COUNT0);
++            if (n > 64u)
++                n = 64u;
++            fm1_usb_rx_sync();
++            for (i = 0; i < n && got + i < len; i++)
++                out[got + i] = ep0buf[i];
++            sie_wr(S_CSR0, 0);                          /* RxPktRdy done */
++            got += n;
++            if (n < mps)
++                break;
++        }
++        if (got > len)
++            got = len;
++        sie_wr(S_CSR0, 0x42u);                          /* status: StatusPkt | TxPktRdy (zero-length OUT) */
++        r = uh_csr0(0, 0x02u);
++    } else {
++        sie_wr(S_CSR0, 0x60u);                          /* status: StatusPkt | ReqPkt (zero-length IN) */
++        r = uh_csr0(0x01u, 0);
++        if (r >= 0)
++            sie_wr(S_CSR0, 0);
++    }
++    return r < 0 ? r : (int)got;
++}
++
++/* ---------------------------------------------------- enumeration --- */
++static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m);
++static int uh_hub2_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m);
++
++/* The device at address 0 (just reset): give it an address, read its configuration, and if it has a USB-MIDI
++ * streaming interface select it. 1 = found, 0 = no (including a hub below depth 0 and a device that fails). */
++static UH_COLD int uh_probe(uint8_t depth, uh_midi_t *m)
++{
++    uint8_t d8[8], mps, cls, addr = uh.next_addr++;
++    uint32_t total;
++    int r;
++    uhd_step(UHS_DESC8);
++    r = uh_ctl(0, 0x80, 6, 0x0100, 0, 8, d8, 8);        /* GET_DESCRIPTOR(device), first 8 bytes */
++    if (r < 8)
++        return 0;
++    mps = d8[7] == 16u || d8[7] == 32u || d8[7] == 64u ? d8[7] : 8u;
++    cls = d8[4];
++    uhd_step(UHS_ADDR);
++    if (uh_ctl(0, 0x00, 5, addr, 0, 0, 0, mps) < 0)     /* SET_ADDRESS */
++        return 0;
++    uh_wait(10);                                        /* the device settles to its new address */
++    uhd_step(UHS_CFG9);
++    r = uh_ctl(addr, 0x80, 6, 0x0200, 0, 9, uh_cfg, mps);
++    if (r < 9)
++        return 0;
++    total = (uint32_t)(uh_cfg[2] | uh_cfg[3] << 8);
++    if (total > sizeof uh_cfg)
++        total = sizeof uh_cfg;
++    if (total > 9u) {
++        uhd_step(UHS_CFG);
++        r = uh_ctl(addr, 0x80, 6, 0x0200, 0, (uint16_t)total, uh_cfg, mps);
++        if (r < 9)
++            return 0;
++        total = (uint32_t)r;
++    }
++    if (cls == 9u) {                                    /* a hub; (1.19.57) one behind it too: USB-C hubs often are two */
++        if (depth == 1u) uhd.hubhub = 1;
++        return depth == 0u ? uh_hub_probe(addr, mps, uh_cfg[5], m) : depth == 1u ? uh_hub2_probe(addr, mps, uh_cfg[5], m) : 0;
++    }
++    if (!uh_parse_midi(uh_cfg, total, m))
++        return 0;
++    uhd_step(UHS_SETCFG);
++    if (uh_ctl(addr, 0x00, 9, m->cfg, 0, 0, 0, mps) < 0)   /* SET_CONFIGURATION */
++        return 0;
++    if (m->alt) uhd_step(UHS_SETIF);
++    if (m->alt && uh_ctl(addr, 0x01, 11, m->alt, m->iface, 0, 0, mps) < 0)   /* SET_INTERFACE */
++        return 0;
++    uh.dev = addr;
++    return 1;
++}
++
++/* Probe only this downstream port; keep the hub and the other devices configured. Each port reuses its
++ * address on reconnect, so repeated hot-plugs cannot exhaust the USB address space. */
++static int uh_port_probe(uint8_t addr, uint8_t mps, uint8_t p, uint32_t st, uint8_t depth, uint8_t abase, uh_midi_t *m);
++static UH_COLD int uh_hub_port_probe(uint8_t p, uint32_t st, uh_midi_t *m)
++{
++    return uh_port_probe(uh.hub_addr, uh.hub_mps, p, st, 1u, UH_FIRST_ADDR, m);
++}
++/* (1.19.57) a hub's port p at any depth: reset, then the device at abase + p (the root hub's ports 2..8, a hub
++ * behind it 10..16) probed at depth */
++static UH_COLD int uh_port_probe(uint8_t addr, uint8_t mps, uint8_t p, uint32_t st, uint8_t depth, uint8_t abase, uh_midi_t *m)
++{
++    uint8_t b[4];
++    uint32_t t;
++    if (!(st & 0x0001u) || (st & 0x0200u))              /* nothing there, or low speed */
++        return 0;
++    uhd_step(UHS_HUBPORT);
++    if (uh_ctl(addr, 0x23, 3, 4, p, 0, 0, mps) < 0)    /* SET_FEATURE(PORT_RESET) */
++        return 0;
++    t = fm1_ms;
++    for (;;) {
++        if (uh_ctl(addr, 0xA3, 0, 0, p, 4, b, mps) >= 4 && (b[2] & 0x10u))   /* C_PORT_RESET */
++            break;
++        if (fm1_ms - t > 500u)
++            return 0;
++        uh_wait(10);
++    }
++    uh_ctl(addr, 0x23, 1, 20, p, 0, 0, mps);            /* CLEAR_FEATURE(C_PORT_RESET) */
++    if (uh_ctl(addr, 0xA3, 0, 0, p, 4, b, mps) < 4 || !(b[0] & 0x02u))   /* enabled? */
++        return 0;
++    uh_wait(20);                                        /* reset recovery */
++    uh.next_addr = (uint8_t)(abase + p);
++    return uh_probe(depth, m);
++}
++
++/* Read and acknowledge connection changes, including disconnects and unsupported devices. An unresponsive
++ * hub is left alone until root unplug/replug, rather than repeating a blocking control timeout forever. */
++static UH_COLD int uh_hub_status(uint8_t p, uint8_t *b)
++{
++    if (uh_ctl(uh.hub_addr, 0xA3, 0, 0, p, 4, b, uh.hub_mps) < 4 ||
++        ((b[2] & 1u) && uh_ctl(uh.hub_addr, 0x23, 1, 16, p, 0, 0, uh.hub_mps) < 0)) {
++        uh.hub_addr = 0;
++        return 0;
++    }
++    return 1;
++}
++
++/* Configure and power the root hub once. After the initial scan, idle polling uses connection-change bits. */
++static UH_COLD int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
++{
++    uint8_t b[16], ports, p;                            /* (the hub descriptor is 9 bytes with <= 7 ports) */
++    uint32_t good;
++    uhd_step(UHS_HUB);
++    if (uh_ctl(addr, 0x00, 9, cfgval, 0, 0, 0, mps) < 0)
++        return 0;
++    if (uh_ctl(addr, 0xA0, 6, 0x2900, 0, 9, b, mps) < 7)   /* hub descriptor */
++        return 0;
++    ports = b[2] > 7u ? 7u : b[2];
++    uhd_step(UHS_HUBPWR);
++    good = (uint32_t)b[5] * 2u;                         /* bPwrOn2PwrGood, in 2 ms */
++    for (p = 1; p <= ports; p++)
++        uh_ctl(addr, 0x23, 3, 8, p, 0, 0, mps);         /* SET_FEATURE(PORT_POWER) */
++    uh_wait((good < 100u ? 100u : good) + 100u);        /* power good, then the devices announce themselves */
++    uh.hub_addr = addr;
++    uh.hub_mps = mps;
++    uh.hub_ports = ports;
++    uh.hub_poll_port = 1;
++    uh.hub_poll_ms = fm1_ms;
++    for (p = 1; p <= ports; p++) {
++        if (!uh_hub_status(p, b))
++            return 0;
++        if (uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), m))
++            return 1;
++    }
++    return 0;
++}
++
++/* (1.19.57) a hub behind the root hub (a USB-C hub's second chip): configured and powered, its ports probed once;
++ * no hot-plug polling below it (a device plugged in later there: unplug the hub or toggle host mode) */
++static UH_COLD int uh_hub2_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
++{
++    uint8_t b[16], ports, p;
++    uint32_t good;
++    if (uh_ctl(addr, 0x00, 9, cfgval, 0, 0, 0, mps) < 0)
++        return 0;
++    if (uh_ctl(addr, 0xA0, 6, 0x2900, 0, 9, b, mps) < 7)
++        return 0;
++    ports = b[2] > 7u ? 7u : b[2];
++    good = (uint32_t)b[5] * 2u;
++    for (p = 1; p <= ports; p++)
++        uh_ctl(addr, 0x23, 3, 8, p, 0, 0, mps);
++    uh_wait((good < 100u ? 100u : good) + 100u);
++    for (p = 1; p <= ports; p++) {
++        if (uh_ctl(addr, 0xA3, 0, 0, p, 4, b, mps) < 4)
++            return 0;
++        if ((b[2] & 1u) && uh_ctl(addr, 0x23, 1, 16, p, 0, 0, mps) < 0)
++            return 0;
++        if (uh_port_probe(addr, mps, p, (uint32_t)(b[0] | b[1] << 8), 2u, UH_FIRST_ADDR + 8u, m))
++            return 1;
++    }
++    return 0;
++}
++
++/* Host EP1 has independent RX/TX DMA slots. Both target endpoints belong to this device and alternate setting. */
++static UH_COLD void uh_start_ep(const uh_midi_t *m)
++{
++    sie_wr(S_FADDR, uh.dev);
++    sie_wr(S_INDEX, 1);
++    uh.in_ep = m->in_ep;
++    uh.out_mps = (uint8_t)m->out_mps;
++    uh.tx_count = uh.tx_errors = 0;
++    uh.line_idle = 0;
++    if (m->in_ep) {
++        fm1_usb_ep_rxbuf(1, uh_rx);
++        sie_wr(S_RXMAXP, 0xFF);
++        sie_wr(S_RXCSR1, 0x90);                         /* clear data toggle, flush */
++        sie_wr(S_RXCSR2, 0);
++        sie_wr(S_RXTYPE, (uint32_t)(m->in_type << 4 | m->in_ep));
++        sie_wr(S_RXINTERVAL, m->in_type == 3u ? m->in_interval : 0u);
++        sie_wr(S_RXCSR1, 0x20u);                        /* ReqPkt */
++    }
++    if (m->out_ep) {
++        fm1_usb_ep_txbuf(1, ep1tx);
++        sie_wr(S_TXMAXP, 0xFF);                         /* AC79 USB0's DMA maximum, as in the device driver */
++        sie_wr(S_TXCSR1, 0x48);                         /* ClrDataTog | FlushFIFO, only at endpoint start */
++        sie_wr(S_TXCSR2, 0x20);                         /* MODE: TX half of a bidirectional endpoint */
++        sie_wr(S_TXTYPE, (uint32_t)(m->out_type << 4 | m->out_ep));
++        sie_wr(S_TXINTERVAL, m->out_type == 3u ? m->out_interval : 0u);
++    }
++    fm1_usb_ep_enable(1u << 1);
++    uh.errors = 0;
++    uh.fault = 0;
++    midi_links++;
++    RING_PUBLISH();
++    uhd_step(UHS_RUN);
++    uh.run = 1;
++}
++
++/* Stop admitting output before discarding queued notes. The app consumes midi_usb_lost to release USB
++ * input owners and arrange output cleanup, including a packet with an uncertain ACK. */
++static UH_COLD void uh_session_end(void)
++{
++    uh.run = 0;
++    uh.out_mps = 0;
++    uh.tx_count = 0;
++    mo_r = mo_w;
++    RING_PUBLISH();
++    midi_in_lost = 1;                                   /* seq.c ends the MIDI notes still held */
++#if FELUCCA_USB_HOST_RELEASE
++    uhn.ri = 0;                                         /* (its notes let go at once, the rest in the next passes) */
++    uh_release();
++#endif
++}
++
++/* the controller's port as a host with nothing attached yet */
++static UH_COLD void uh_host_up(void)
++{
++    usb.timeouts = 0;
++    fm1_usb_reset();
++    uh_wait(25);
++    fm1_usb_host_attach(ep0buf);
++    uh_wait(25);
++    sie_wr(S_INTRUSBE, 0);
++    sie_wr(S_INTRTX1E, 0);
++    sie_wr(S_INTRTX2E, 0);
++    sie_wr(S_INTRRX1E, 0);
++    sie_wr(S_INTRRX2E, 0);
++    fm1_usb_ep_enable(0x1Fu);
++    sie_wr(S_FADDR, 0);
++    sie_wr(S_DEVCTL, 0x03u);                            /* session + host request */
++    uh.seen = 0;
++    uh.line_idle = 0;
++    uh.hub_addr = 0;
++    uhd_step(UHS_WAIT);
++}
++
++/* a device is on the line: reset the bus and find the MIDI endpoint */
++static UH_COLD void uh_connect(void)
++{
++    uh_midi_t m;
++    uint32_t k, ok = 0;
++    if (sie_rd(S_DEVCTL) & 0x20u) {                     /* low speed (FSDev is bit 6, LSDev bit 5) */
++        uhd_step(UHS_LOW);
++        if (!uh.tried)
++            uh.msg = UH_MSG_LOW;                        /* said once per attach, as NO MIDI is */
++        uh.tried = 1;
++        return;
++    }
++    {   /* (1.19.57) the bus reset as USB 2.0 times a root port's (TDRSTR 50 ms; was 30 ms), 100 ms of recovery (was
++         * 30), and again with 200, 400, 800 ms when the first request got no answer at all (some hubs answer late; a
++         * powered USB-C hub on the FM-1 needed six unanswered requests before its first answer) */
++        uhd.hubhub = 0;
++        for (k = 0; k < 4u && !ok; k++) {
++            uhd.tries = (uint8_t)(k + 1u);
++            uhd_step(UHS_RESET);
++            sie_wr(S_POWER, 0x08u);                     /* bus reset */
++            uh_wait(50);
++            sie_wr(S_POWER, 0);
++            uh_wait(100u << k);
++            uh.next_addr = UH_FIRST_ADDR;
++            uhd.last_err = 0;
++            ok = (uint32_t)uh_probe(0, &m);
++            if (ok || uhd.err_step != UHS_DESC8 || uhd.last_err != -1)
++                break;                                  /* (an answer came, or a timeout: no point in another reset) */
++        }
++    }
++    if (ok) {
++        uh_start_ep(&m);
++        uh.msg = UH_MSG_MIDI;
++        uh.tried = 0;
++    } else {
++        if (!uh.tried)
++            uh.msg = UH_MSG_NOMIDI;                     /* said once per attach */
++        uh.tried = 1;
++        uhd_step(UHS_TRIED);
++    }
++}
++
++/* Main loop. usb_host_switch requests the mode; this finds and keeps a controller. */
++static UH_COLD void usb_host_task(uint32_t now)
++{
++#if FELUCCA_USB_HOST_RELEASE
++    uh_release();
++#endif
++    if (usb.detached)
++        return;
++    if (uh.want != uh.on) {
++        usb.up = 0;                                     /* TIMER5 leaves the SIE to this context */
++        RING_PUBLISH();
++        usb.config = 0;
++        usb.suspended = 0;
++        uh_session_end();
++        uh.fault = 0;
++        uh.tried = 0;
++        if (uh.want) {
++#if FELUCCA_UAC
++            uac_stream(0);
++#endif
++#if FELUCCA_UAC_OUT
++            uo_stream(0);
++#endif
++#if FELUCCA_CDC
++            cdc.dtr = cdc.e0_rx = cdc.rx_pend = 0;
++#endif
++#if FELUCCA_OTA
++            so_r = so_w;
++            sx_collect = sx_ready = sx_busy = 0;
++#endif
++#if FELUCCA_MIRROR
++            mr_r = mr_w;
++            tx_mid = 0;
++#endif
++            usb.sx_on = 0;
++            fm1_usb_off();
++            uh.on = 1;
++            RING_PUBLISH();
++            uhd.maxstep = uhd.err_step = uhd.tries = uhd.hubhub = 0;   /* (a new session's info) */
++            uhd.last_err = 0;
++            uh_host_up();
++            uh.retry_ms = now;
++            uh.msg = UH_MSG_ON;
++        } else {
++            uh.on = 0;
++            RING_PUBLISH();
++            uhd_step(UHS_OFF);
++            fm1_usb_off();
++            uh.msg = UH_MSG_OFF;
++        }
++        return;
++    }
++    if (!uh.on)
++        return;
++    if (uh.fault) {                                     /* stall, or the controller stopped answering (TIMER5 cleared run) */
++        uh_session_end();
++        uh.fault = 0;
++        uh_host_up();
++        uh.retry_ms = now + 500u;
++        uh.msg = UH_MSG_LOST;
++        return;
++    }
++    if (uh.run)
++        return;
++    if ((int32_t)(now - uh.t_ms) < 20 || (int32_t)(now - uh.retry_ms) < 0)
++        return;
++    uh.t_ms = now;
++    if (!fm1_usb_line()) {
++        uh.seen = 0;
++        if (uh.line_idle < 5u) uh.line_idle++;
++        if (uh.line_idle >= 5u) {                       /* debounce root disconnect while idle too */
++            uh.tried = 0;
++            uh.hub_addr = 0;
++        }
++        if (uhd.step != UHS_WAIT && uh.line_idle >= 5u) uhd_step(UHS_WAIT);   /* (unplugged: waiting again) */
++        return;
++    }
++    uh.line_idle = 0;
++    if (uh.tried) {
++        if (uh.hub_addr && uh.hub_ports && (uint32_t)(now - uh.hub_poll_ms) >= 100u) {
++            uint8_t b[4], p = uh.hub_poll_port;
++            uh_midi_t m;
++            uh.hub_poll_ms = now;
++            uh.hub_poll_port = p == uh.hub_ports ? 1u : (uint8_t)(p + 1u);
++            if (uh_hub_status(p, b) && (b[2] & 1u) && (b[0] & 1u) && !(b[1] & 2u)) {
++                uh_wait(100);                          /* newly attached device settles before port reset */
++                if (uh_hub_status(p, b) && uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), &m)) {
++                    uh_start_ep(&m);
++                    uh.msg = UH_MSG_MIDI;
++                    uh.tried = 0;
++                }
++            }
++        }
++        return;                                        /* direct failures wait for root unplug/replug */
++    }
++    if (uh.seen < 5u) {                                 /* 100 ms of a steady line before the bus reset */
++        uh.seen++;
++        uhd_step(UHS_SEEN);
++        return;
++    }
++    uh.seen = 0;
++    uh_connect();
++}
++
++/* ------------------------------------------------------ TIMER5 ISR --- */
++static UH_COLD void uh_fail(void)
++{
++    uh.run = 0;
++    uh.fault = 1;
++}
++
++/* Retain ring slots and the DMA buffer until ACK. A NAK or transient error retries the same data toggle;
++ * a stall, repeated errors or 500 ms without completion hands recovery to the main loop. Never wait here. */
++static void uh_tx_poll(void)
++{
++    uint32_t csr = sie_rd(S_TXCSR1), n = 0;
++    if (uh.tx_count) {
++        if ((csr & 0x20u) || fm1_ms - uh.tx_ms >= 500u) {
++            uh_fail();
++            return;
++        }
++        if (csr & 0x84u) {                              /* Error / NAK timeout */
++            if ((csr & 4u) && ++uh.tx_errors >= UH_MAX_ERRORS) {
++                uh_fail();
++                return;
++            }
++            sie_wr(S_TXCSR1, 0x01u);                    /* retry retained FIFO, preserving data toggle */
++            return;
++        }
++        if (csr & 0x03u) return;                        /* TxPktRdy / FIFONotEmpty: no ACK yet */
++        RING_PUBLISH();
++        mo_r += uh.tx_count;
++        uh.tx_count = uh.tx_errors = 0;
++    }
++    while (mo_r + n / 4u != mo_w && n + 4u <= uh.out_mps) {
++        uint32_t p = midi_out_q[(mo_r + n / 4u) % MQ];
++        ep1tx[n] = (uint8_t)p;
++        ep1tx[n + 1] = (uint8_t)(p >> 8);
++        ep1tx[n + 2] = (uint8_t)(p >> 16);
++        ep1tx[n + 3] = (uint8_t)(p >> 24);
++        n += 4u;
++    }
++    if (!n) return;
++    uh.tx_count = (uint8_t)(n / 4u);
++    uh.tx_ms = fm1_ms;
++    fm1_usb_ep_send(1, ep1tx, n);
++    sie_wr(S_TXCSR1, 0x01u);
++}
++
++static void uh_poll(void)
++{
++    uint32_t csr, n, i;
++    if (!fm1_usb_line()) {
++        /* EOP also drives SE0 briefly. Require 8 ms of idle samples, not one sample during a packet. */
++        if (++uh.line_idle >= 16u) uh_fail();
++        return;
++    }
++    uh.line_idle = 0;
++    sie_wr(S_INDEX, 1);
++    if (uh.out_mps) uh_tx_poll();
++    if (!uh.run || !uh.in_ep) return;
++    csr = sie_rd(S_RXCSR1);
++    if (csr & 0x40u) {                                  /* RxStall: the endpoint is gone */
++        uh_fail();
++        return;
++    }
++    if (csr & 0x0Cu) {                                  /* Error / DataError: no usable answer */
++        if (++uh.errors >= UH_MAX_ERRORS) {
++            uh_fail();
++            return;
++        }
++        sie_wr(S_RXCSR1, 0x20u);                        /* the flags clear (written 0) and the request goes again; the
++                                                         * data toggle stays: it is reset when the endpoint starts only */
++        return;
++    }
++    if (csr & 0x01u) {                                  /* a packet is in uh_rx */
++        n = sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8);
++        if (n > 64u)
++            n = 64u;
++        fm1_usb_rx_sync();
++#ifndef FELUCCA_LOADER
++        if (MQ - (mi_w - mi_r) < EP1_ROOM)
++            return;                                     /* ring too full: the packet stays, retried next poll */
++#endif
++        for (i = 0; i + 3u < n; i += 4u) {
++            uint32_t p = uh_midi_ok((uint32_t)uh_rx[i] | (uint32_t)uh_rx[i + 1] << 8 |
++                                    (uint32_t)uh_rx[i + 2] << 16 | (uint32_t)uh_rx[i + 3] << 24);
++            if (p) {
++                midi_enqueue(p, 1u);
++#if FELUCCA_USB_HOST_RELEASE
++                uh_track(p);
++#endif
++                uh.events++;
++            }
++        }
++        uh.pkts++;
++        uh.errors = 0;
++        sie_wr(S_RXCSR1, 0x10u);                        /* release the packet */
++        sie_wr(S_RXCSR1, 0x20u);                        /* and ask for the next */
++        return;
++    }
++    if (!(csr & 0x20u))                                 /* nothing pending: ask */
++        sie_wr(S_RXCSR1, 0x20u);
++}
++#endif /* FELUCCA_USB_HOST */
+diff --git a/firmware/src/usb_host_desc.h b/firmware/src/usb_host_desc.h
+new file mode 100644
+index 0000000..8b16487
+--- /dev/null
++++ b/firmware/src/usb_host_desc.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++ * Copyright (C) 2026 Adrien Tibi (Recursive Field Instruments)
++ * Ported from Melodee; source revisions and MPL permission: see NOTICE. */
++/* USB host: what the host reads from an attached device, with no register access (usb_host.c uses it; the host
++ * tests include it alone).
++ *   uh_parse_midi   a configuration descriptor -> the first MIDI 1.0 streaming alternate setting with usable
++ *                   IN and/or OUT endpoints (an output-only synth is usable too)
++ *   uh_midi_ok      one USB-MIDI event packet -> 1 when it is a channel message or a clock / transport byte */
++#pragma once
++#include <stdint.h>
++
++typedef struct {
++    uint8_t found;               /* a usable endpoint of a MIDI streaming interface was found */
++    uint8_t cfg;                 /* bConfigurationValue */
++    uint8_t iface, alt;          /* its interface and alternate setting */
++    uint8_t in_ep;               /* endpoint number (without the direction bit) */
++    uint8_t in_type;             /* 2 bulk, 3 interrupt */
++    uint8_t in_interval;         /* bInterval (interrupt only) */
++    uint16_t in_mps;
++    uint8_t out_ep;              /* the OUT endpoint of the same interface, 0 = none */
++    uint8_t out_type, out_interval;
++    uint16_t out_mps;
++} uh_midi_t;
++
++/* d / len: the configuration descriptor as read (possibly cut short: a descriptor that does not fit is ignored) */
++static int uh_parse_midi(const uint8_t *d, uint32_t len, uh_midi_t *m)
++{
++    uint32_t i = 0;
++    uint8_t cfg = 0, in_midi = 0;
++    *m = (uh_midi_t){0};
++    while (i + 2u <= len) {
++        uint32_t l = d[i];
++        if (l < 2u || i + l > len)
++            break;
++        if (d[i + 1] == 2u && l >= 9u) {
++            cfg = d[i + 5];
++        } else if (d[i + 1] == 4u && l >= 9u) {
++            if (m->found) break;                        /* never combine interfaces or alternate settings */
++            m->cfg = cfg;
++            m->iface = d[i + 2];
++            m->alt = d[i + 3];
++            in_midi = d[i + 5] == 1u && d[i + 6] == 3u && d[i + 7] == 0u;
++        } else if (d[i + 1] == 5u && l >= 7u && in_midi) {
++            uint8_t ea = d[i + 2], type = d[i + 3] & 3u;
++            uint16_t mps = (uint16_t)(d[i + 4] | d[i + 5] << 8);
++            /* A bulk endpoint declaring a high-speed size (128..512) at full speed: 64 (the most a full-speed bulk
++             * packet holds on the wire). Elektron's Digitone II answers a full-speed host with its high-speed
++             * descriptor (512) and stalls the device qualifier: "NO MIDI" before (felucca-bsp 7cc64ce) */
++            if (type == 2u && (mps == 128u || mps == 256u || mps == 512u))
++                mps = 64u;
++            /* Full-speed USB-MIDI 1.0 events are four bytes. The buffers hold at most 64 bytes. */
++            if ((ea & 15u) && !(ea & 0x70u) && mps >= 4u && mps <= 64u &&
++                ((type == 2u && (mps == 8u || mps == 16u || mps == 32u || mps == 64u)) ||
++                 (type == 3u && d[i + 6]))) {
++                if ((ea & 0x80u) && !m->in_ep) {
++                    m->found = 1;
++                    m->in_ep = ea & 0x0Fu;
++                    m->in_type = type;
++                    m->in_interval = d[i + 6];
++                    m->in_mps = mps;
++                } else if (!(ea & 0x80u) && !m->out_ep) {
++                    m->found = 1;
++                    m->out_ep = ea & 0x0Fu;
++                    m->out_type = type;
++                    m->out_interval = d[i + 6];
++                    m->out_mps = mps & ~3u;          /* send whole event packets only */
++                }
++            }
++        }
++        i += l;
++    }
++    return m->found;
++}
++
++/* A USB-MIDI event packet: cable / CIN, then the MIDI bytes. Channel messages (CIN 8..E whose status matches)
++ * and the one-byte clock, start, continue and stop are passed on; SysEx and everything else is not: a
++ * controller has no business with the SysEx commands (update, editor) that usb.c's own parser answers. The
++ * cable number is dropped. Returns the packet to enqueue, or 0. */
++static uint32_t uh_midi_ok(uint32_t pkt)
++{
++    uint32_t cin = pkt & 15u, st = (pkt >> 8) & 0xFFu;
++    pkt &= ~0xF0u;
++    if (cin == 0xFu)
++        return st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu ? pkt : 0u;
++    if (cin >= 8u && cin <= 0xEu && (st >> 4) == cin && !((pkt >> 16) & 0x80u) &&
++        ((cin == 0xCu || cin == 0xDu) || !(pkt & 0x80000000u)))
++        return pkt;
++    return 0u;
++}
+diff --git a/tests/drum_only_test.c b/tests/drum_only_test.c
+new file mode 100644
+index 0000000..7e7d402
+--- /dev/null
++++ b/tests/drum_only_test.c
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-3.0-only */
++/* SLOOP_DRUM_ONLY: synth tracks stay silent (steps, MIDI), the drum track plays, MIDI clock / START / STOP in and out.
++ * Build: cc -O2 -w -Ibuild/gen -Ifirmware/src -Ifirmware/hal tests/drum_only_test.c -lm */
++#define main hostsim_main
++#include "hostsim.c"
++#undef main
++static int fails;
++static void check(int ok, const char *what) { printf("drum-only: %-60s %s\n", what, ok ? "ok" : "FAIL"); fails += !ok; }
++static int32_t run(uint32_t blocks, uint32_t *hits)
++{
++    int32_t out[CTL * 2], pk = 0;
++    uint32_t b, i, a;
++    for (b = 0; b < blocks; b++) {
++        a = drums.age;
++        mix_block(out, CTL);
++        if (hits) *hits += drums.age - a;
++        for (i = 0; i < CTL * 2; i++) { int32_t v = out[i] < 0 ? -out[i] : out[i]; if (v > pk) pk = v; }
++    }
++    return pk;
++}
++static void rt(uint32_t st) { midi_in_q[mi_w++ % MQ] = 0x0Fu | st << 8; }
++int main(void)
++{
++    uint32_t i, h = 0, k;
++    _Static_assert(SLOOP_DRUM_ONLY, "build with the default");
++    host_tracks_init();
++    for (i = 0; i < NPART; i++)
++        for (k = 0; k < 16; k++) {
++            step_t *s = &trk[i].step[k]; s->n = 1; s->note[0] = 60; s->time = ST_NOTE; s->vel = 100;
++            trk[i].seq_active = 1;
++        }
++    transport_req = 1;
++    check(run(3000, 0) < 16, "synth steps in a project make no sound");
++    midi_in_q[mi_w++ % MQ] = 0x09u | 0x90u << 8 | 60u << 16 | 100u << 24;   /* CH1: track 1's */
++    check(run(200, 0) < 16, "a MIDI note on a synth channel makes no sound");
++    midi_in_q[mi_w++ % MQ] = 0x09u | 0x99u << 8 | 36u << 16 | 100u << 24;   /* CH10: drums */
++    check(run(200, &h) > 1000 && h >= 1, "a MIDI note on CH 10 plays the drum track");
++    transport_req = 2; run(3000, 0);
++    /* clock in from USB (the port that host mode fills) */
++    song.g[G_SYNC] = 1;
++    rt(0xFA);
++    for (i = 0; i < 48; i++) { rt(0xF8); for (k = 0; k < 14; k++) { run(1, 0); } fm1_ms += 21; }
++    check(song.playing, "SYNC USB: START starts the drum track");
++    rt(0xFC); run(4, 0);
++    check(!song.playing, "SYNC USB: STOP stops it");
++    printf("drum-only: %s\n", fails ? "FAILED" : "all OK");
++    return fails;
++}
+diff --git a/tests/usb_host_test.c b/tests/usb_host_test.c
+new file mode 100644
+index 0000000..a9bc425
+--- /dev/null
++++ b/tests/usb_host_test.c
+@@ -0,0 +1,1159 @@
++/* SPDX-License-Identifier: MPL-2.0
++ * Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++ * Copyright (C) 2026 Adrien Tibi (Recursive Field Instruments)
++ * Ported from Melodee; source revisions and MPL permission: see NOTICE. 
++ * SLOOP copy: from felucca-bsp tests/usb_host_test.c (InfeKt-FM1 1.32.2), with shims for this usb.c. */
++/* USB MIDI host (chip/usb_host.c, usb_host_desc.h): the production code against a model of the SIE and of
++ * what hangs on the cable. The model answers EP0 requests the way a keyboard, a hub and a mass-storage stick do,
++ * so this tests the enumeration order, the hub handling, the packet filter and the fault paths. It does not test
++ * the controller: the register sequences come from the AC79 SDK's USB0 host code and need a bench. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
++#include "../firmware/hal/fm1_usb.h"
++#pragma GCC diagnostic pop
++
++/* ------------------------------------------------------- the devices --- */
++enum { KBD, HUB, STICK, NDEV };
++typedef struct {
++    uint8_t addr, cfg, alt, present, in_default;
++    uint8_t cls, mps0;
++    const uint8_t *cfgd;
++    uint16_t cfglen;
++    uint8_t ports;                      /* hub: downstream devices by port (1-based), 0 = empty */
++    uint8_t port_dev[8], port_pow[8], port_en[8], port_chg[8];
++    uint32_t seen_set_cfg, seen_set_if, seen_probe;
++} dev_t_;
++static dev_t_ dev[NDEV];
++static uint8_t kbd_cfg[128], stick_cfg[64], hub_cfg[32];
++static uint16_t kbd_cfg_len;
++static int root;                        /* the device on the root port, -1 none */
++static dev_t_ *dflt;                    /* the device answering at address 0 */
++
++static uint16_t build_kbd_cfg(uint8_t *d, int with_out)
++{
++    static const uint8_t body[] = {
++        9, 4, 0, 0, 0, 1, 1, 0, 0,                      /* IF0 audio control */
++        9, 0x24, 1, 0, 1, 9, 0, 1, 1,
++        9, 4, 1, 0, 2, 1, 3, 0, 0,                      /* IF1 MIDI streaming, two endpoints */
++        7, 0x24, 1, 0, 1, 0x41, 0,
++        6, 0x24, 2, 1, 1, 0,
++        9, 0x24, 3, 1, 3, 1, 2, 1, 0,
++        9, 5, 0x02, 2, 64, 0, 0, 0, 0,                  /* OUT first, as many devices list it */
++        5, 0x25, 1, 1, 1,
++        9, 5, 0x81, 2, 64, 0, 0, 0, 0,                  /* EP1 IN bulk */
++        5, 0x25, 1, 1, 3,
++    };
++    uint16_t n = 9u + sizeof body;
++    static const uint8_t head[9] = {9, 2, 0, 0, 2, 1, 0, 0x80, 50};
++    memcpy(d, head, 9);
++    memcpy(d + 9, body, sizeof body);
++    if (!with_out) {
++        memmove(d + 58, d + 72, n - 72u);              /* remove OUT and its class-specific descriptor */
++        n -= 14;
++        d[31] = 1;
++    }
++    d[2] = (uint8_t)n;
++    d[3] = (uint8_t)(n >> 8);
++    return n;
++}
++
++static void devices_init(void)
++{
++    static const uint8_t stick[] = {9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0,
++                                    7, 5, 0x81, 2, 64, 0, 0, 7, 5, 0x02, 2, 64, 0, 0};
++    static const uint8_t hub[] = {9, 2, 25, 0, 1, 1, 0, 0xE0, 50, 9, 4, 0, 0, 1, 9, 0, 0, 0,
++                                  7, 5, 0x81, 3, 1, 0, 12};
++    memset(dev, 0, sizeof dev);
++    kbd_cfg_len = build_kbd_cfg(kbd_cfg, 1);
++    memcpy(stick_cfg, stick, sizeof stick);
++    memcpy(hub_cfg, hub, sizeof hub);
++    dev[KBD] = (dev_t_){.present = 1, .cls = 0, .mps0 = 64, .cfgd = kbd_cfg, .cfglen = kbd_cfg_len};
++    dev[HUB] = (dev_t_){.present = 1, .cls = 9, .mps0 = 64, .cfgd = hub_cfg, .cfglen = 25, .ports = 4};
++    dev[STICK] = (dev_t_){.present = 1, .cls = 0, .mps0 = 8, .cfgd = stick_cfg, .cfglen = 32};
++    root = -1;
++    dflt = 0;
++}
++
++/* --------------------------------------------------- the SIE and bus --- */
++static uint8_t regs[4][32], common[16], index_reg, rsp[512];
++static uint32_t rsp_len, rsp_pos, ep_cnt[5];
++static void *ep_radr[5];
++static void *ep_tadr[5];
++static uint32_t USB_CON0, line_state;
++static uint8_t bus_dead;                /* nothing answers (cable pulled) */
++static uint8_t ep0_timeout;             /* SETUP stays busy until the driver's deadline */
++static uint8_t devctl_ls;               /* the device is low speed */
++static uint32_t ctl_requests, setup_requests, rx_toggle_clears;
++static uint32_t tx_toggle_clears, off_count;
++static uint32_t root_resets, host_attaches, port_resets[8];
++static uint32_t wire[512], wire_n;
++static dev_t_ *pend_dev;
++static uint8_t pend_addr;
++static uint8_t rx_q[8][64];
++static uint8_t rx_n[8];
++static uint32_t rx_head, rx_tail;
++
++static dev_t_ *by_addr(uint8_t a)
++{
++    int i;
++    if (a == 0)
++        return dflt;
++    for (i = 0; i < NDEV; i++)
++        if (dev[i].present && dev[i].addr == a && !dev[i].in_default)
++            return &dev[i];
++    return 0;
++}
++
++static void bus_reset(void)
++{
++    int i;
++    root_resets++;
++    for (i = 0; i < NDEV; i++) {
++        dev[i].addr = 0;
++        dev[i].cfg = 0;
++        memset(dev[i].port_pow, 0, sizeof dev[i].port_pow);
++        memset(dev[i].port_en, 0, sizeof dev[i].port_en);
++        memset(dev[i].port_chg, 0, sizeof dev[i].port_chg);
++    }
++    dflt = root >= 0 ? &dev[root] : 0;
++}
++
++static int hub_port_dev(dev_t_ *h, uint32_t port)
++{
++    return port >= 1 && port <= h->ports ? (int)h->port_dev[port] - 1 : -1;
++}
++
++/* a SETUP packet to `d`: fill rsp, return 1 if answered, 0 if stalled */
++static int answer(dev_t_ *d, const uint8_t *s)
++{
++    uint8_t rt = s[0], rq = s[1];
++    uint16_t val = (uint16_t)(s[2] | s[3] << 8), idx = (uint16_t)(s[4] | s[5] << 8), len = (uint16_t)(s[6] | s[7] << 8);
++    uint32_t n = 0;
++    rsp_len = rsp_pos = 0;
++    ctl_requests++;
++    if (rt == 0x80 && rq == 6 && (val >> 8) == 1) {
++        d->seen_probe++;
++        uint8_t dd[18] = {18, 1, 0x00, 0x02, d->cls, 0, 0, d->mps0, 0x09, 0x12, 1, 0, 0, 1, 1, 2, 0, 1};
++        memcpy(rsp, dd, 18);
++        n = 18;
++    } else if (rt == 0x80 && rq == 6 && (val >> 8) == 2) {
++        memcpy(rsp, d->cfgd, d->cfglen);
++        n = d->cfglen;
++    } else if (rt == 0xA0 && rq == 6 && val == 0x2900 && d->ports) {
++        uint8_t hd[9] = {9, 0x29, d->ports, 0, 0, 10, 0, 0, 0xFF};
++        memcpy(rsp, hd, 9);
++        n = 9;
++    } else if (rt == 0x00 && rq == 5) {
++        pend_dev = d;                                   /* takes effect after the status stage */
++        pend_addr = (uint8_t)val;
++    } else if (rt == 0x00 && rq == 9) {
++        d->cfg = (uint8_t)val;
++        d->seen_set_cfg++;
++    } else if (rt == 0x01 && rq == 11) {
++        d->alt = (uint8_t)val;
++        d->seen_set_if++;
++    } else if (rt == 0x23 && rq == 3 && d->ports) {
++        int c = hub_port_dev(d, idx);
++        if (val == 8)
++            d->port_pow[idx] = 1;
++        if (val == 4 && d->port_pow[idx]) {
++            port_resets[idx]++;
++            d->port_en[idx] = 1;
++            d->port_chg[idx] |= 0x10;
++            if (c >= 0) {
++                dev[c].addr = 0;
++                dev[c].in_default = 1;
++                dflt = &dev[c];
++            }
++        }
++    } else if (rt == 0x23 && rq == 1 && d->ports) {
++        if (val == 16)
++            d->port_chg[idx] &= (uint8_t)~1u;
++        if (val == 20)
++            d->port_chg[idx] &= (uint8_t)~0x10u;
++    } else if (rt == 0xA3 && rq == 0 && d->ports) {
++        int c = hub_port_dev(d, idx);
++        uint32_t st = (c >= 0 && d->port_pow[idx] ? 1u : 0u) | (d->port_en[idx] ? 2u : 0u) | 0x100u;
++        rsp[0] = (uint8_t)st;
++        rsp[1] = (uint8_t)(st >> 8);
++        rsp[2] = d->port_chg[idx];
++        rsp[3] = 0;
++        n = 4;
++    } else {
++        return 0;
++    }
++    rsp_len = n < len ? n : len;
++    return 1;
++}
++
++static void deliver_rx(void)            /* an IN request is pending on EP1 and the keyboard has something */
++{
++    dev_t_ *d;
++    if (regs[1][20] & 1u || !(regs[1][20] & 0x20u))
++        return;
++    if (bus_dead) {
++        regs[1][20] = 0x04;
++        return;
++    }
++    d = by_addr(common[0]);
++    if (!d || d != &dev[KBD] || rx_head == rx_tail)
++        return;
++    memcpy(ep_radr[1], rx_q[rx_tail % 8], rx_n[rx_tail % 8]);
++    regs[1][22] = rx_n[rx_tail % 8];
++    regs[1][23] = 0;
++    rx_tail++;
++    regs[1][20] = 1;
++}
++
++static int csr0_rx_kept;                                /* EP0 as the device's: writing 0 clears SentStall only
++                                                         * (felucca-bsp 3c80360's test) */
++static void mock_write(uint32_t r, uint32_t v)
++{
++    if (r == 14) {
++        index_reg = (uint8_t)v;
++    } else if (csr0_rx_kept && index_reg == 0 && r == 17 && !v) {
++        regs[0][17] &= 1u;                              /* the device's SentStall cleared: RxPktRdy stays */
++    } else if (r == 1 && (v & 8u)) {                    /* POWER: bus reset */
++        bus_reset();
++        common[r] = (uint8_t)v;
++    } else if (r < 16) {
++        common[r] = (uint8_t)v;
++    } else if (index_reg == 0 && r == 17) {             /* EP0 CSR, host */
++        dev_t_ *d = by_addr(common[0]);
++        if (v == 0x0A) {
++            setup_requests++;
++            uint8_t s[8];
++            memcpy(s, ep_radr[0], 8);
++            if (ep0_timeout)
++                regs[0][17] = 2;
++            else if (bus_dead || !d || !answer(d, s))
++                regs[0][17] = 0x10;                     /* no answer */
++            else
++                regs[0][17] = 0;
++        } else if (v == 0x20) {
++            uint32_t mps = d && d->mps0 ? d->mps0 : 8u, n = rsp_len - rsp_pos;
++            if (n > mps)
++                n = mps;
++            memcpy(ep_radr[0], rsp + rsp_pos, n);
++            rsp_pos += n;
++            regs[0][22] = (uint8_t)n;
++            regs[0][17] = 1;
++        } else if (v == 0x60) {
++            regs[0][22] = 0;
++            regs[0][17] = bus_dead || !d ? 0x10 : 1;
++            if (pend_dev) {
++                pend_dev->addr = pend_addr;
++                pend_dev->in_default = 0;
++                if (pend_dev == dflt)
++                    dflt = 0;
++                pend_dev = 0;
++            }
++        } else if (v == 0x42) {
++            regs[0][17] = bus_dead || !d ? 0x10 : 0;
++        } else {
++            regs[0][17] = (uint8_t)v;
++        }
++    } else if (index_reg == 1 && r == 17) {
++        if (v & 0x40u) tx_toggle_clears++;
++        regs[1][17] = v & 1u ? 3u : 0u;               /* TXPKTRDY/FIFONotEmpty until an explicit ACK */
++    } else if (index_reg == 1 && r == 20) {
++        if (v == 0x20) {
++            regs[1][20] = 0x20;
++            deliver_rx();
++        } else if (v == 0x10) {
++            regs[1][20] &= (uint8_t)~1u;
++        } else if (v == 0x80) {
++            rx_toggle_clears++;                         /* ClrDataTog with nothing else */
++            regs[1][20] = 0;
++        } else {
++            regs[1][20] = (uint8_t)v;
++        }
++    } else {
++        regs[index_reg][r] = (uint8_t)v;
++    }
++}
++static uint8_t last_read;
++static void mock_rd(uint32_t r) { last_read = (uint8_t)r; }
++static uint32_t mock_dt(void)
++{
++    uint32_t r = last_read;
++    if (r == 15)
++        return devctl_ls ? 0x20u : 0x40u;
++    return r < 16 ? common[r] : regs[index_reg][r];
++}
++static void mock_enable(uint32_t eps) { (void)eps; }
++static void mock_txbuf(uint32_t ep, void *p) { ep_tadr[ep] = p; }
++static void mock_rxbuf(uint32_t ep, void *p) { ep_radr[ep] = p; }
++static void mock_send(uint32_t ep, void *p, uint32_t n) { ep_tadr[ep] = p; ep_cnt[ep] = n; }
++static void mock_ep0_send(void *p, uint32_t n) { mock_send(0, p, n); }
++static void mock_ep0_buf(void *p) { ep_radr[0] = p; }
++static void mock_nop(void) {}
++static void mock_off(void) { off_count++; USB_CON0 = 0; }
++static void mock_attach(void *p) { (void)p; }
++static void mock_host_attach(void *p) { host_attaches++; ep_radr[0] = p; USB_CON0 = 0x25; }
++static uint32_t mock_one(void) { return 1; }
++static uint32_t mock_zero(void) { return 0; }
++static uint32_t mock_line(void) { return line_state; }
++static void fm1_delay_ms(uint32_t ms) { (void)ms; }
++
++#define fm1_usb_ep_enable mock_enable
++#define fm1_usb_ep_txbuf mock_txbuf
++#define fm1_usb_ep_rxbuf mock_rxbuf
++#define fm1_usb_ep_send mock_send
++#define fm1_usb_ep0_send mock_ep0_send
++#define fm1_usb_ep0_buf mock_ep0_buf
++#define fm1_usb_ep4_rxbuf(p) mock_rxbuf(4, p)
++#define fm1_usb_ep4_send(p, n) mock_send(4, p, n)
++#define fm1_usb_rx_sync mock_nop
++#define fm1_usb_sie_on mock_one
++#define fm1_usb_sie_done mock_one
++#define fm1_usb_sie_wr_start mock_write
++#define fm1_usb_sie_rd_start mock_rd
++#define fm1_usb_sie_data mock_dt
++#define fm1_usb_reset mock_nop
++#define fm1_usb_off mock_off
++#define fm1_usb_attach mock_attach
++#define fm1_usb_host_attach mock_host_attach
++#define fm1_usb_line mock_line
++#define fm1_usb_sof_take mock_zero
++#define fm1_wdt_feed() (fm1_ms++)                       /* the host code's waits run on this clock */
++#define RING_PUBLISH() ((void)0)
++#define FELUCCA_UAC TEST_UAC
++#define FELUCCA_CDC 1
++#define FELUCCA_OTA 0
++#define FELUCCA_USB_HOST TEST_HOST
++#ifndef TEST_UAC
++#define TEST_UAC 0
++#endif
++#ifndef TEST_HOST
++#define TEST_HOST 1
++#endif
++#define FELUCCA_UAC_48K 0
++#define FELUCCA_UAC_OUT TEST_UAC
++#define HALF_FRAMES 128u
++static volatile uint32_t render_peak;
++static volatile uint8_t render_busy;
++static volatile uint32_t fm1_ms;
++static uint8_t midi_in_overflow;
++#define midi_usb_lost midi_in_lost
++#include "../firmware/src/usb.c"
++static int midi_out_try(uint32_t p) { uint32_t w = mo_w; midi_out_event(p); return mo_w != w; }
++static void usb_cdc_switch(uint32_t on) { (void)on; }
++static uint32_t midi_out_link(void) { return midi_links; }
++static uint32_t midi_out_room(void) { return usb_midi_out_ready() ? MQ - (mo_w - mo_r) : 0u; }
++
++#if FELUCCA_USB_HOST
++/* ---------------------------------------------------------- the tests --- */
++static void connect(int which)
++{
++    devices_init();
++    root = which;
++    bus_dead = devctl_ls = ep0_timeout = 0;
++    memset(common, 0, sizeof common);
++    memset(regs, 0, sizeof regs);
++    dflt = 0;
++    rx_head = rx_tail = 0;
++    mi_r = mi_w = 0;
++    mo_r = mo_w = 0;
++    wire_n = 0;
++    root_resets = host_attaches = 0;
++    memset(port_resets, 0, sizeof port_resets);
++    midi_in_overflow = 0;
++    if (which == HUB) {
++        dev[HUB].port_dev[1] = STICK + 1;               /* port 1: a mass-storage stick, port 3: the keyboard */
++        dev[HUB].port_dev[3] = KBD + 1;
++    }
++    line_state = 2;
++    uh.pkts = uh.events = 0;
++}
++
++static void host_on(void)
++{
++    usb_host_switch(1);
++    usb_host_task(fm1_ms);
++    assert(uh.on && uh.msg == UH_MSG_ON && !usb.up);
++    uh.msg = 0;
++}
++
++static int enumerate(void)                              /* the main loop until run or give-up */
++{
++    int k;
++    for (k = 0; k < 400 && !uh.run; k++) {
++        fm1_ms += 20;
++        usb_host_task(fm1_ms);
++    }
++    return uh.run;
++}
++
++static void push_packet(uint32_t pkt)
++{
++    uint8_t *q = rx_q[rx_head % 8];
++    q[0] = (uint8_t)pkt;
++    q[1] = (uint8_t)(pkt >> 8);
++    q[2] = (uint8_t)(pkt >> 16);
++    q[3] = (uint8_t)(pkt >> 24);
++    rx_n[rx_head % 8] = 4;
++    rx_head++;
++}
++
++static void poll_n(int n)
++{
++    while (n--) {
++        usb_poll();
++        deliver_rx();
++    }
++}
++
++static void test_parse(void)
++{
++    uh_midi_t m;
++    uint8_t cut[128];
++    assert(uh_parse_midi(kbd_cfg, kbd_cfg_len, &m));
++    assert(m.found && m.cfg == 1 && m.iface == 1 && m.alt == 0 && m.in_ep == 1 && m.in_type == 2 &&
++           m.in_mps == 64 && m.out_ep == 2);
++    assert(!uh_parse_midi(stick_cfg, 32, &m) && !m.found);
++    assert(!uh_parse_midi(hub_cfg, 25, &m));
++    memcpy(cut, kbd_cfg, kbd_cfg_len);
++    assert(uh_parse_midi(cut, 76, &m) && m.out_ep && !m.in_ep); /* OUT remains usable when IN is truncated */
++    assert(uh_parse_midi(cut, kbd_cfg_len, &m));
++    cut[72] = 0;                                            /* a zero-length descriptor ends the walk safely */
++    assert(uh_parse_midi(cut, kbd_cfg_len, &m) && m.out_ep && !m.in_ep);
++    assert(uh_midi_ok(0x643C9009u) == 0x643C9009u);        /* note on ch0 */
++    assert(uh_midi_ok(0x643C9019u) == 0x643C9009u);        /* cable 1 is dropped */
++    assert(uh_midi_ok(0x0000F80Fu) == 0x0000F80Fu);        /* clock */
++    assert(uh_midi_ok(0x0000F70Fu) == 0 && uh_midi_ok(0x4F7DF004u) == 0);   /* SysEx, other realtime */
++    assert(uh_midi_ok(0x643C8009u) == 0);                  /* CIN does not match status */
++    assert(uh_midi_ok(0x003CC00Cu) == 0x003CC00Cu);        /* program change */
++    assert(uh_midi_ok(0x64BC9009u) == 0 && uh_midi_ok(0xE43C9009u) == 0);   /* data bytes with bit 7 */
++    puts("USB host: descriptor walk and packet filter: OK");
++}
++
++static void test_keyboard(int via_hub)
++{
++    connect(via_hub ? HUB : KBD);
++    host_on();
++    assert(enumerate());
++    assert(uh.run && uh.msg == UH_MSG_MIDI);
++    uh.msg = 0;
++    assert(dev[KBD].cfg == 1 && dev[KBD].addr == uh.dev && dev[KBD].addr != 0);
++    if (via_hub) {
++        assert(dev[HUB].cfg == 1 && dev[HUB].addr == 1);
++        assert(dev[STICK].addr != 0 && dev[STICK].addr != dev[KBD].addr);   /* the stick was addressed, then passed over */
++        assert(dev[KBD].addr == 4);                    /* stable address per hub port */
++    } else {
++        assert(dev[KBD].addr == 1);
++    }
++    assert(common[0] == dev[KBD].addr);                 /* FADDR is the keyboard's for the endpoint */
++    assert(regs[1][26] == (2 << 4 | 1));                /* RXTYPE: bulk, endpoint 1 */
++    assert(regs[1][19] == 0xFF);
++
++    /* events: note on, SysEx (dropped), clock, note on from cable 1 */
++    push_packet(0x643C9009u);                           /* cin 9: 90 3C 64 */
++    push_packet(0x4F7DF004u);                           /* SysEx start: dropped */
++    push_packet(0x0000F80Fu);                           /* clock */
++    push_packet(0x7F409119u);                           /* cable 1 note on ch1 */
++    poll_n(8);
++    assert(mi_w - mi_r == 3);
++    assert(midi_in_q[mi_r % MQ] == 0x643C9009u );
++    assert(midi_in_q[(mi_r + 1) % MQ] == 0x0000F80Fu);
++    assert(midi_in_q[(mi_r + 2) % MQ] == 0x7F409109u);  /* the cable bits are gone */
++    assert(uh.pkts == 4 && uh.events == 3);
++
++    /* a full ring holds the packet back instead of overflowing */
++    mi_r = mi_w = 0;
++    mi_w = MQ - 10u;                                    /* fewer than EP1_ROOM free */
++    mi_r = 0;
++    push_packet(0x643C9009u);
++    poll_n(4);
++    assert(mi_w == MQ - 10u && !midi_in_overflow);
++    mi_r = mi_w;                                        /* the main loop drained it */
++    poll_n(2);
++    assert(mi_w == mi_r + 1u);
++    mi_r = mi_w;
++
++    /* the cable goes: errors, then a fault the main loop recovers from */
++    bus_dead = 1;
++    line_state = 0;
++    rx_toggle_clears = 0;
++    poll_n(40);
++    assert(!uh.run && uh.fault);
++    assert(rx_toggle_clears == 0);                      /* errors never reset the data toggle */
++    fm1_ms += 20;
++    usb_host_task(fm1_ms);
++    assert(!uh.fault && !uh.run && uh.msg == UH_MSG_LOST);
++    uh.msg = 0;
++    for (int k = 0; k < 100; k++) {                     /* nothing attached: nothing happens */
++        fm1_ms += 20;
++        usb_host_task(fm1_ms);
++    }
++    assert(!uh.run && uh.msg == 0);
++
++    /* plugged in again */
++    bus_dead = 0;
++    bus_reset();
++    line_state = 2;
++    assert(enumerate() && uh.msg == UH_MSG_MIDI);
++    uh.msg = 0;
++
++    /* back to a device: the host leaves the port */
++    usb_host_switch(0);
++    usb_host_task(fm1_ms);
++    assert(!uh.on && !uh.run && uh.msg == UH_MSG_OFF);
++    uh.msg = 0;
++    usb.up = 0;
++    usb_retry(fm1_ms + 5000u);                          /* usb_start again as a device */
++    assert(usb.up);
++    usb.up = 0;
++    printf("USB host: keyboard %s: enumeration, events, ring back-pressure, unplug, replug, back to device: OK\n",
++           via_hub ? "behind a hub" : "direct");
++}
++
++static void test_no_midi(void)
++{
++    connect(STICK);
++    host_on();
++    assert(!enumerate());
++    assert(uh.msg == UH_MSG_NOMIDI);                    /* said once, then quiet */
++    assert(root_resets == 1 && host_attaches == 1 && dev[STICK].seen_probe == 1);
++    uh.msg = 0;
++    {
++        int k;
++        for (k = 0; k < 400; k++) {
++            fm1_ms += 20;
++            usb_host_task(fm1_ms);
++        }
++    }
++    assert(uh.msg == 0 && !uh.run);
++    assert(root_resets == 1 && host_attaches == 1 && dev[STICK].seen_probe == 1);
++    /* A real root unplug rearms detection, even after an unsupported device. */
++    line_state = 0;
++    for (int k = 0; k < 5; k++) { fm1_ms += 20; usb_host_task(fm1_ms); }
++    root = KBD; line_state = 2;
++    assert(enumerate() && uh.msg == UH_MSG_MIDI && root_resets == 2);
++    usb_host_switch(0);
++    usb_host_task(fm1_ms);
++    uh.msg = 0;
++
++    connect(KBD);
++    devctl_ls = 1;
++    host_on();
++    assert(!enumerate() && uh.msg == UH_MSG_LOW);
++    assert(!root_resets && host_attaches == 1);
++    uh.msg = 0;
++    for (int k = 0; k < 600; k++) {                     /* 12 s with the device still attached: said once */
++        fm1_ms += 20;
++        usb_host_task(fm1_ms);
++    }
++    assert(uh.msg == 0 && !uh.run);
++    assert(!root_resets && host_attaches == 1);
++    usb_host_switch(0);
++    usb_host_task(fm1_ms);
++    uh.msg = 0;
++    puts("USB host: a stick without MIDI, a low-speed device: reported, no endpoint started: OK");
++}
++
++/* Idle hub polls may use EP0, but must never reset/reconfigure devices or enter any timed waits. */
++static void idle_hub(int ticks)
++{
++    uint32_t resets = root_resets, attaches = host_attaches, probes = dev[STICK].seen_probe;
++    uint32_t configs = dev[HUB].seen_set_cfg;
++    uint32_t ports[8];
++    memcpy(ports, port_resets, sizeof ports);
++    while (ticks--) {
++        fm1_ms += 20;
++        uint32_t now = fm1_ms;
++        usb_host_task(now);
++        assert(fm1_ms == now && !uh.run && !uh.msg);
++    }
++    assert(root_resets == resets && host_attaches == attaches && dev[STICK].seen_probe == probes);
++    assert(!memcmp(ports, port_resets, sizeof ports));
++    assert(dev[HUB].cfg == 1 && dev[HUB].seen_set_cfg == configs);
++}
++
++static void test_idle_hub(int with_stick)
++{
++    connect(HUB);
++    dev[HUB].port_dev[3] = 0;
++    if (!with_stick) dev[HUB].port_dev[1] = 0;
++    host_on();
++    assert(!enumerate() && uh.msg == UH_MSG_NOMIDI);
++    assert(root_resets == 1 && host_attaches == 1);
++    assert(dev[STICK].seen_probe == (uint32_t)with_stick);
++    uh.msg = 0;
++    idle_hub(3000);                                    /* one minute: no reset, power-good or reset waits */
++
++    /* An unsupported downstream attachment is tried once, and its change is acknowledged. */
++    dev[HUB].port_dev[1] = STICK + 1;
++    dev[HUB].port_chg[1] |= 1;
++    uint32_t probes = dev[STICK].seen_probe;
++    assert(!enumerate() && dev[STICK].seen_probe == probes + 1 && !dev[HUB].port_chg[1]);
++    idle_hub(600);
++    dev[HUB].port_dev[1] = 0;
++    dev[HUB].port_en[1] = 0;
++    dev[HUB].port_chg[1] |= 1;                         /* disconnects are acknowledged without port reset */
++    idle_hub(100);
++    assert(!dev[HUB].port_chg[1]);
++
++    /* An idle MIDI hot-plug resets only its port, preserving the powered hub and the stick. */
++    uint32_t stick_resets = port_resets[1];
++    dev[HUB].port_dev[3] = KBD + 1;
++    dev[HUB].port_chg[3] |= 1;
++    assert(enumerate() && uh.msg == UH_MSG_MIDI);
++    assert(root_resets == 1 && host_attaches == 1 && port_resets[1] == stick_resets);
++    assert(dev[KBD].addr == 4 && port_resets[3] == 1 && !dev[HUB].port_chg[3]);
++    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
++    printf("USB host: idle hub %s: no repeated resets/waits, downstream hot-plug: OK\n",
++           with_stick ? "with a stick" : "empty");
++}
++
++static void test_failed_probe(void)
++{
++    connect(-1);                                      /* a powered line with nothing answering EP0 */
++    ep0_timeout = 1;
++    host_on();
++    assert(!enumerate() && uh.msg == UH_MSG_NOMIDI);
++    uh.msg = 0;
++    uint32_t requests = setup_requests;
++    for (int k = 0; k < 3000; k++) {
++        fm1_ms += 20;
++        uint32_t now = fm1_ms;
++        usb_host_task(now);
++        assert(fm1_ms == now && !uh.run && !uh.msg);
++    }
++    assert(root_resets == 1 && host_attaches == 1 && setup_requests == requests);
++    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
++
++    connect(HUB);
++    memset(dev[HUB].port_dev, 0, sizeof dev[HUB].port_dev);
++    host_on(); assert(!enumerate()); uh.msg = 0;
++    ep0_timeout = 1;                                  /* configured hub stops answering without line drop */
++    for (int k = 0; k < 30; k++) { fm1_ms += 20; usb_host_task(fm1_ms); }
++    assert(!uh.hub_addr && root_resets == 1);
++    requests = setup_requests;
++    idle_hub(600);
++    assert(setup_requests == requests);
++    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
++    puts("USB host: failed EP0 probe and unresponsive idle hub wait for unplug/replug: OK");
++}
++
++static void test_hub_synth_unplug(void)
++{
++    static const uint8_t synth[] = {9,2,25,0,1,1,0,0x80,50, 9,4,1,0,1,1,3,0,0, 7,5,2,2,8,0,0};
++    connect(HUB);
++    memcpy(kbd_cfg, synth, sizeof synth);
++    dev[KBD].cfglen = sizeof synth;
++    host_on(); assert(enumerate() && !uh.in_ep && uh.out_mps);
++    assert(midi_out_try(0x643c9009u)); usb_poll();
++    dev[HUB].port_dev[3] = 0;
++    dev[HUB].port_en[3] = 0;
++    dev[HUB].port_chg[3] |= 1;
++    dev[KBD].present = 0;
++    /* OUT errors while the root hub remains on the line. */
++    for (uint32_t k = 0; k < UH_MAX_ERRORS; k++) { regs[1][17] = 4; usb_poll(); }
++    assert(uh.fault && !uh.run && line_state == 2);
++    usb_host_task(fm1_ms); assert(!uh.fault && uh.msg == UH_MSG_LOST && mo_r == mo_w);
++    uh.msg = 0;
++    assert(!enumerate() && uh.msg == UH_MSG_NOMIDI);
++    uh.msg = 0;
++    assert(root_resets == 2 && host_attaches == 2);
++    idle_hub(3000);
++    dev[KBD].present = 1;
++    dev[HUB].port_dev[3] = KBD + 1;
++    dev[HUB].port_chg[3] |= 1;
++    assert(enumerate() && !uh.in_ep && uh.out_mps && uh.msg == UH_MSG_MIDI);
++    assert(root_resets == 2 && host_attaches == 2 && dev[KBD].addr == 4);
++    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
++    puts("USB host: unplugged OUT-only synth leaves hub idle without retry resets; replug works: OK");
++}
++
++static void ack_tx(void)
++{
++    const uint8_t *p = ep_tadr[1];
++    assert(regs[1][17] & 1u);
++    assert(ep_cnt[1] && ep_cnt[1] <= uh.out_mps && !(ep_cnt[1] & 3u));
++    for (uint32_t i = 0; i < ep_cnt[1]; i += 4u) {
++        assert(wire_n < sizeof wire / sizeof wire[0]);
++        wire[wire_n++] = (uint32_t)p[i] | (uint32_t)p[i+1] << 8 | (uint32_t)p[i+2] << 16 | (uint32_t)p[i+3] << 24;
++    }
++    regs[1][17] = 0;                                   /* ACK empties the FIFO and clears TXPKTRDY */
++}
++
++static void recover_host(void)
++{
++    usb_host_task(fm1_ms);
++    assert(!uh.run && !uh.fault && midi_usb_lost && mo_r == mo_w);
++    midi_usb_lost = 0;                                 /* the production audio ISR consumes this */
++    assert(enumerate());
++}
++
++static void test_host_output(int via_hub)
++{
++    connect(via_hub ? HUB : KBD);
++    host_on(); assert(enumerate());
++    assert(usb_midi_out_ready() && !usb.config);
++    line_state = 0; usb_poll(); assert(uh.run);        /* an EOP sample is not an unplug */
++    line_state = 2; usb_poll(); assert(uh.run && !uh.line_idle);
++    assert(regs[1][24] == 0x22 && regs[1][25] == 0 && regs[1][18] == 0x20);
++    uint32_t first = mo_r, toggles = tx_toggle_clears;
++    for (uint32_t i = 0; i < MQ; i++)
++        assert(midi_out_try(0x09u | (0x90u | (i & 15u)) << 8 | i << 16 | 93u << 24));
++    assert(!midi_out_try(0x003c8008u));               /* full: releases remain CPU0's responsibility */
++    usb_poll();
++    assert(uh.tx_count == 16 && mo_r == first && ep_cnt[1] == 64);
++    uint8_t pending[64]; memcpy(pending, ep_tadr[1], 64);
++    push_packet(0x643c9009u); poll_n(8);                /* input continues while output is busy */
++    assert(mi_w == 1 && mo_r == first && !memcmp(pending, ep_tadr[1], 64));
++    regs[1][17] = 0x80; usb_poll();                    /* NAK: retain ring and data */
++    assert(mo_r == first && tx_toggle_clears == toggles);
++    regs[1][17] = 0x04; usb_poll();                    /* transient bus error: same packet/toggle */
++    assert(mo_r == first && !memcmp(pending, ep_tadr[1], 64) && tx_toggle_clears == toggles);
++    while (mo_r != mo_w) { ack_tx(); usb_poll(); }
++    assert(wire_n == MQ && !uh.tx_count);
++    for (uint32_t i = 0; i < MQ; i++)
++        assert(wire[i] == (0x09u | (0x90u | (i & 15u)) << 8 | i << 16 | 93u << 24));
++    /* Ring wrap and short packets preserve release/controller order. */
++    assert(midi_out_try(0x003c8008u)); assert(midi_out_try(0x000040bbu));
++    usb_poll(); assert(ep_cnt[1] == 8 && mo_w - mo_r == 2);
++    ack_tx(); usb_poll(); assert(wire[MQ] == 0x003c8008u && wire[MQ+1] == 0x000040bbu);
++    /* A stall discards old queued note-ons and requests cleanup, then re-enumerates. */
++    assert(midi_out_try(0x643c9009u)); usb_poll(); regs[1][17] = 0x20; usb_poll();
++    assert(uh.fault && !uh.run && !midi_out_try(0x643d9009u)); recover_host();
++    assert(mo_r == mo_w && !uh.tx_count);
++    /* Persistent errors and an unresponsive/NAKing output have bounded recovery. */
++    assert(midi_out_try(0x643c9009u)); usb_poll();
++    for (uint32_t i = 0; i < UH_MAX_ERRORS; i++) { regs[1][17] = 4; usb_poll(); }
++    assert(uh.fault); recover_host();
++    assert(midi_out_try(0x643c9009u)); usb_poll(); fm1_ms += 500; usb_poll();
++    assert(uh.fault); recover_host();
++    /* A console-layout change must not take host DMA away from its ISR. */
++    uint32_t off = off_count, type = regs[1][24];
++    usb_cdc_switch(!usb_cdc_on);
++    assert(uh.run && off_count == off && regs[1][24] == type);
++    usb_host_switch(0); usb_host_task(fm1_ms);
++    assert(!uh.on && !usb_midi_out_ready());
++    usb_retry(fm1_ms + 1000); usb.config = 1;
++    assert(midi_out_try(0x643c9009u));               /* ordinary computer-facing output remains available */
++    usb.config = usb.up = 0; mo_r = mo_w;
++    printf("USB host OUT %s: duplex, ACK ownership, NAK/error retries, bounded faults, mode settings: OK\n",
++           via_hub ? "behind a hub" : "direct");
++}
++
++static void test_endpoint_selection(void)
++{
++    uh_midi_t m;
++    uint8_t d[] = {9,2,41,0,1,1,0,0x80,50,
++                  9,4,2,1,1,1,3,0,0, 7,5,2,2,8,0,0,
++                  9,4,2,2,1,1,3,0,0, 7,5,0x81,2,64,0,0};
++    assert(uh_parse_midi(d, sizeof d, &m) && m.alt == 1 && m.out_ep == 2 && m.out_mps == 8 && !m.in_ep);
++    d[14] = 0;                                        /* first alternate isn't MIDI: use second */
++    assert(uh_parse_midi(d, sizeof d, &m) && m.alt == 2 && m.in_ep == 1 && !m.out_ep);
++    d[32] = 2;                                        /* MIDI 2.0 protocol is not a MIDI 1.0 event stream */
++    assert(!uh_parse_midi(d, sizeof d, &m));
++    d[32] = 0; d[38] = 0;                             /* invalid packet size */
++    assert(!uh_parse_midi(d, sizeof d, &m));
++    {   /* (1.19.62, felucca-bsp 7cc64ce's test) Elektron Digitone II (1935:0134), its descriptor as read: bulk 512 on
++         * both MIDI endpoints, given to a full-speed host as well (it stalls the device qualifier): used as 64 */
++        static const uint8_t dn2[] = {
++            0x09,0x02,0x65,0x00,0x02,0x01,0x00,0xc0,0x03, 0x09,0x04,0x00,0x00,0x00,0x01,0x01,0x00,0x00,
++            0x09,0x24,0x01,0x00,0x01,0x09,0x00,0x01,0x01, 0x09,0x04,0x01,0x00,0x02,0x01,0x03,0x00,0x00,
++            0x07,0x24,0x01,0x00,0x01,0x41,0x00, 0x06,0x24,0x02,0x01,0x01,0x00, 0x06,0x24,0x02,0x02,0x02,0x00,
++            0x09,0x24,0x03,0x01,0x03,0x01,0x02,0x01,0x00, 0x09,0x24,0x03,0x02,0x04,0x01,0x01,0x01,0x00,
++            0x09,0x05,0x01,0x02,0x00,0x02,0x00,0x00,0x00, 0x05,0x25,0x01,0x01,0x01,
++            0x09,0x05,0x81,0x02,0x00,0x02,0x00,0x00,0x00, 0x05,0x25,0x01,0x01,0x03};
++        static uint8_t dx[sizeof dn2];
++        assert(sizeof dn2 == 101u);
++        assert(uh_parse_midi(dn2, sizeof dn2, &m) && m.iface == 1 && m.in_ep == 1 && m.in_mps == 64 && m.out_ep == 1 &&
++               m.out_mps == 64);
++        memcpy(dx, dn2, sizeof dx);                   /* an interrupt endpoint of 512 is still refused, a bulk 1023 too */
++        dx[76] = 3; dx[90] = 3;
++        assert(!uh_parse_midi(dx, sizeof dx, &m));
++        memcpy(dx, dn2, sizeof dx);
++        dx[77] = 0xFF; dx[78] = 0x03; dx[91] = 0xFF; dx[92] = 0x03;
++        assert(!uh_parse_midi(dx, sizeof dx, &m));
++        printf("USB host: Digitone II's high-speed bulk 512 taken as 64 (interrupt 512, bulk 1023 refused): OK\n");
++    }
++    /* A receive-only controller rejects output; an output-only synth is still enumerated. */
++    connect(KBD); kbd_cfg_len = build_kbd_cfg(kbd_cfg, 0);
++    host_on(); assert(enumerate() && uh.in_ep && !uh.out_mps && !midi_out_try(0x643c9009u));
++    usb_host_switch(0); usb_host_task(fm1_ms);
++    connect(KBD);
++    kbd_cfg_len = 25; memcpy(kbd_cfg, d, 25); kbd_cfg[14] = 1;
++    kbd_cfg[2] = 25;
++    host_on(); assert(enumerate() && !uh.in_ep && uh.out_mps == 8 && dev[KBD].alt == 1);
++    for (uint32_t i = 0; i < 3; i++) assert(midi_out_try(0x643c9009u + (i << 16)));
++    usb_poll(); assert(ep_cnt[1] == 8); ack_tx(); usb_poll();
++    assert(ep_cnt[1] == 4); ack_tx(); usb_poll(); assert(wire_n == 3 && mo_r == mo_w);
++    line_state = 0; poll_n(16); assert(!uh.run && uh.fault); /* idle output-only unplug still detected */
++    usb_host_switch(0); usb_host_task(fm1_ms);
++    puts("USB host: output-only synth, input-only controller, alternate boundaries, protocol/packet validation: OK");
++}
++
++static void test_device_mode_untouched(void)
++{
++    /* with the host off, usb_poll is the device driver and usb_host_task does nothing */
++    connect(KBD);
++    uh.want = uh.on = uh.run = 0;
++    usb.up = 0;
++    usb_host_task(100);
++    assert(!uh.on && !uh.msg);
++    usb_retry(fm1_ms + 5000u);
++    assert(usb.up);
++    usb.up = 0;
++    puts("USB host: off at boot, the device side starts as before: OK");
++}
++
++static void test_mode_lifecycle(void)
++{
++    connect(KBD);
++    usb_start(); usb.config = 1;
++    cdc.dtr = 1;
++#if FELUCCA_UAC
++    uac_stream(1);
++#endif
++#if FELUCCA_UAC_OUT
++    uo_stream(1);
++#endif
++    uint32_t link = midi_out_link();
++    host_on();
++    assert(usb_host_active() && !usb_host_connected() && !cdc.dtr);
++#if FELUCCA_UAC
++    assert(!uac.alt);
++#endif
++#if FELUCCA_UAC_OUT
++    assert(!uo.alt);
++#endif
++    assert(enumerate() && usb_host_connected() && midi_out_link() == link + 1u);
++    assert(usb_host_message() == UH_MSG_MIDI && usb_host_message() == UH_MSG_NONE);
++    uint32_t off = off_count;
++    usb_retry(fm1_ms + 5000u);
++    assert(uh.run && off_count == off && !usb.up);
++    usb_detach();
++    assert(!usb_host_active() && !uh.run && midi_usb_lost);
++    usb_host_switch(1); usb_host_task(fm1_ms + 5000u); usb_retry(fm1_ms + 5000u);
++    assert(!uh.on && !usb.up && off_count == off + 1u);
++    puts("USB host: mode API, audio/CDC stop, link generation, retry exclusion and detach: OK");
++}
++
++#if FELUCCA_UAC
++/* the USB audio input's packets against the I2S's clock (12 MHz / 272 = 44,117.6 Hz, 128-frame halves fed at the
++ * play point, a tap up to jit_us late), one packet a ms, the frames numbered: none lost or repeated, and with
++ * FELUCCA_UAC_PAT every packet 44 or 45 frames */
++static void uac_run(uint32_t jit_us, uint32_t *sizes)
++{
++    static int32_t blk[2u * HALF_FRAMES];
++    uint32_t d[UA_MAXF], next = 0, expect = 0, seen = 0, k, ms, half = 0, rnd = 12345u, late_us = 0;
++    const uint64_t half_ns = 128ull * 272ull * 1000ull / 12ull;   /* 2,901,333 ns */
++    usb.config = 1;
++    uac_stream(1);
++    uac.flowing = 1;
++    uac.underruns = uac.overruns = uac.odd = 0;
++    for (k = 0; k < 8u; k++) sizes[k] = 0;
++    for (ms = 1; ms <= 120000u; ms++) {                 /* two minutes, an IN token a ms */
++        while ((uint64_t)half * half_ns / 1000u + late_us <= (uint64_t)ms * 1000u) {   /* the halves due by now */
++            uint32_t i;
++            uac_render_start();
++            for (i = 0; i < HALF_FRAMES; i++) {
++                blk[2u * i] = (int32_t)((next + i) & 0x7FFFu) << 8;   /* the frame's number, 15 bits */
++                blk[2u * i + 1u] = 0;
++            }
++            uac_tap(blk, HALF_FRAMES);
++            next += HALF_FRAMES;
++            half++;
++            rnd = rnd * 1103515245u + 12345u;
++            late_us = jit_us ? (rnd >> 8) % (jit_us + 1u) : 0u;   /* the next tap up to jit_us late */
++        }
++        k = uac_packet(d);
++        assert(k >= 43u && k <= UA_MAXF);
++        sizes[k - 43u]++;
++        for (uint32_t i = 0; i < k; i++) {
++            const uint32_t f = d[i] & 0xFFFFu;
++            if (ms < 100u) continue;                    /* (the priming's silence, the first block's fade in) */
++            if (seen) assert(f == (expect & 0x7FFFu));
++            seen = 1;
++            expect = f + 1u;
++        }
++    }
++    assert(uac.underruns == 0 && uac.overruns == 0);
++    uac_stream(0);
++    usb.config = 0;
++}
++
++static void test_uac_packets(void)
++{
++    uint32_t s[8], j;
++    for (j = 0; j <= 800u; j += 400u) {
++        uac_run(j, s);
++#if FELUCCA_UAC_PAT
++        assert(s[0] == 0 && s[3] == 0 && uac.odd == 0);   /* (43 and 46: none) */
++#endif
++        printf("USB audio: jitter %u us: packets 43:%u 44:%u 45:%u 46:%u, off the pattern %u, fill %u..%u\n",
++               j, s[0], s[1], s[2], s[3], uac.odd, uac.fill_lo, uac.fill_hi);
++    }
++    puts("USB audio: two minutes at 44,117.6 Hz, no frame lost or repeated: OK");
++}
++#endif
++
++#if FELUCCA_UAC
++/* The stream against a host that may stop taking packets (a stall), a producer that may deliver halves in bursts
++ * (taps at render time with a FIFO) or late: the polls (2 kHz) and the IN tokens (1 ms) modelled as uac_service
++ * sees them, the host concatenating what it gets. The left channel is a 220 Hz sine at half scale: a step between
++ * two recorded frames above UAC_CLICK is a click (the sine's own steps are ~510, a 32-frame fade's ~1,050) */
++#define UAC_CLICK 2048
++typedef struct {
++    const char *name;
++    uint32_t ms, jit_us, burst;          /* run length; taps up to jit_us late; halves delivered burst at a time */
++    uint32_t stall_at[4], stall_len[4];  /* host stalls: no IN token for len ms from at ms */
++} uac_case;
++typedef struct {
++    uint32_t clicks, max_step, overruns, underruns, stalls, fill_hi, high_ms, frames_in, frames_out, odd, skips, late, wait_max;
++} uac_res;
++
++static uac_res uac_sim(const uac_case *c)
++{
++    static uint32_t pkt[UA_MAXF];
++    const uint64_t half_ns = 128ull * 272ull * 1000ull / 12ull;
++    uac_res r;
++    double s1 = 0.0, s2 = 0.0;                          /* the sine: s[n] = k s[n-1] - s[n-2] */
++    const double k2 = 1.999018376639733, amp = 16384.0 * 256.0;
++    uint32_t half = 0, rnd = 777u, late_us = 0, have = 0, n = 0, p, i, pend = 0, started = 0;
++    int32_t prev = 0;
++    memset(&r, 0, sizeof r);
++    usb.config = 1;
++    uac_stream(1);
++    uac.underruns = uac.overruns = uac.odd = uac.stalls = uac.skips = uac.ov_read = uac.late = 0;
++    s1 = 0.0;
++    s2 = -amp * 0.031330;                               /* (sin of -w: a start at phase 0) */
++    for (p = 0; p < 2u * c->ms; p++) {                  /* a poll every 0.5 ms */
++        const uint64_t t_us = (uint64_t)p * 500u;
++        uint32_t ms = (uint32_t)(t_us / 1000u), stalled = 0;
++        while ((uint64_t)half * half_ns / 1000u + late_us <= t_us) {   /* the halves due by now */
++            static int32_t q[4][2u * HALF_FRAMES];
++            for (i = 0; i < HALF_FRAMES; i++) {
++                double v = k2 * s1 - s2;
++                s2 = s1;
++                s1 = v;
++                q[pend][2u * i] = (int32_t)v;
++                q[pend][2u * i + 1u] = (int32_t)(((half * HALF_FRAMES + i) & 0x7FFFu) << 8);
++            }
++            half++;
++            r.frames_in += HALF_FRAMES;
++            if (++pend >= c->burst) {                   /* a burst: each half's render start, then its tap */
++                for (i = 0; i < pend; i++) {
++                    uac_render_start();
++                    uac_tap(q[i], HALF_FRAMES);
++                    if (uac.fill_min > UA_HI + 32u && uac.go)
++                        r.high_ms++;                    /* (counted per half: converted below) */
++                }
++                pend = 0;
++            }
++            rnd = rnd * 1103515245u + 12345u;
++            late_us = c->jit_us ? (rnd >> 8) % (c->jit_us + 1u) : 0u;
++        }
++        if (have)
++            uac_waiting();
++        else {
++            n = uac_next();
++            for (i = 0; i < n; i++)
++                pkt[i] = ep4tx[i];
++            have = 1;
++        }
++        for (i = 0; i < 4u; i++)
++            if (c->stall_len[i] && ms >= c->stall_at[i] && ms < c->stall_at[i] + c->stall_len[i])
++                stalled = 1;
++        if (!(t_us % 1000u) && have && !stalled) {     /* the IN token, 0.25 ms after this poll */
++            for (i = 0; i < n; i++) {
++                int32_t v = (int16_t)(pkt[i] & 0xFFFFu), d = v > prev ? v - prev : prev - v;
++                if (v)
++                    started = 1;
++                if (started && d > UAC_CLICK)
++                    r.clicks++;
++                if (started && (uint32_t)d > r.max_step)
++                    r.max_step = (uint32_t)d;
++                prev = v;
++            }
++            r.frames_out += n;
++            have = 0;
++        }
++    }
++    r.overruns = uac.overruns;
++    r.underruns = uac.underruns;
++    r.stalls = uac.stalls;
++    r.fill_hi = uac.fill_hi;
++    r.odd = uac.odd;
++    r.skips = uac.skips;
++    r.late = uac.late;
++    r.wait_max = uac.wait_max;
++    assert(uac.ov_read == 0);                           /* (a full ring with the host reading: never here) */
++    r.high_ms = (uint32_t)((uint64_t)r.high_ms * half_ns / 1000000u);
++    uac_stream(0);
++    usb.config = 0;
++    return r;
++}
++
++static void test_uac_disturbed(void)
++{
++    static const uac_case C[] = {
++        {"steady", 20000u, 0u, 1u, {0}, {0}},
++        {"jitter 800 us", 20000u, 800u, 1u, {0}, {0}},
++        {"bursts of 2 halves", 20000u, 0u, 2u, {0}, {0}},
++        {"bursts of 3 halves", 20000u, 0u, 3u, {0}, {0}},
++        {"stall 5 ms", 6000u, 0u, 1u, {2000u}, {5u}},
++        {"stall 10 ms", 6000u, 0u, 1u, {2000u}, {10u}},
++        {"stall 20 ms", 6000u, 0u, 1u, {2000u}, {20u}},
++        {"stall 40 ms", 6000u, 0u, 1u, {2000u}, {40u}},
++        {"stall 60 ms", 6000u, 0u, 1u, {2000u}, {60u}},
++        {"stall 2 s", 6000u, 0u, 1u, {2000u}, {2000u}},
++        {"stalls 6+6 ms 150 ms apart", 6000u, 0u, 1u, {2000u, 2156u}, {6u, 6u}},
++        {"stalls 4 ms x4 100 ms apart", 6000u, 0u, 1u, {2000u, 2100u, 2200u, 2300u}, {4u, 4u, 4u, 4u}},
++    };
++    uint32_t i;
++    for (i = 0; i < sizeof C / sizeof C[0]; i++) {
++        const uac_res r = uac_sim(&C[i]);
++        printf("USB audio %-28s clicks %u (max step %5u) O%u U%u S%u X%u fill hi %u, %u ms above the band, "
++               "frames %u in %u out, late %u, wait %u\n", C[i].name, r.clicks, r.max_step, r.overruns, r.underruns, r.stalls,
++               r.skips, r.fill_hi, r.high_ms, r.frames_in, r.frames_out, r.late, r.wait_max);
++        fflush(stdout);
++        if (C[i].burst > 1u)
++            continue;                                   /* (taps at render time with a FIFO: reported only) */
++        assert(r.clicks == 0 && r.underruns == 0 && (!FELUCCA_UAC_PAT || r.odd == 0));   /* the start fades in, a stall's end crossfades */
++        if (!C[i].stall_len[0])
++            assert(r.overruns == 0 && r.skips == 0 && r.late == 0 && r.wait_max <= 2u);
++        else {
++            const uint32_t w = 2u * C[i].stall_len[0] - 1u;   /* (the polls: 2 a ms) */
++            assert(r.overruns <= 1u && (r.skips >= 1u || (UA_DEEP && !r.overruns)));
++            assert(r.late == (C[i].stall_len[1] ? (C[i].stall_len[3] ? 4u : 2u) : 1u));
++            assert(r.wait_max >= (w > 255u ? 255u : w));
++        }
++        if (C[i].stall_len[0] < 10u)
++            assert(r.overruns == 0);                    /* short stalls, one after another: the ring takes them */
++    }
++    puts("USB audio: host stalls of 4 ms .. 2 s: no hard step, a full ring at most once a stall: OK");
++}
++#endif
++
++#if FELUCCA_USB_HOST_RELEASE
++/* (fm1-base 1.19.57) FELUCCA_USB_HOST_RELEASE: what a session held is let go through the input ring at its end */
++static void test_release(void)
++{
++    uint32_t k, got[8], n = 0;
++    connect(KBD);
++    midi_in_overflow = 0;
++    host_on(); assert(enumerate());
++    while (uhn.ri < UH_REL_N) { mi_r = mi_w; uh_release(); }   /* (what earlier tests' sessions held) */
++    mi_r = mi_w;
++    push_packet(0x643C9009u);                           /* ch 1 note 60 on */
++    push_packet(0x40489209u);                           /* ch 3 note 72 on */
++    push_packet(0x7F40B00Bu);                           /* ch 1 pedal down */
++    push_packet(0x407F9F09u);                           /* ch 16 note 127 on */
++    push_packet(0x003C8008u);                           /* ch 1 note 60 off */
++    push_packet(0x00009F09u);                           /* ch 16 note 0, velocity 0: an off of nothing */
++    poll_n(12);
++    assert(mi_w - mi_r == 6);
++    mi_r = mi_w;
++    line_state = 0;
++    for (k = 0; k < 16u; k++) usb_poll();               /* unplugged */
++    assert(uh.fault);
++    usb_host_task(fm1_ms);                              /* the session's end, its notes queued (one pass) */
++    assert(uh.msg == UH_MSG_LOST && midi_usb_lost);
++    midi_usb_lost = 0; uh.msg = 0;
++    while (mi_r != mi_w) { assert(n < 8u ); got[n++] = midi_in_q[mi_r++ % MQ]; }
++    assert(n == 3);
++    assert(got[0] == 0x00488208u);                      /* ch 3 note 72 off (channel order) */
++    assert(got[1] == 0x007F8F08u);                      /* ch 16 note 127 off */
++    assert(got[2] == 0x0040B00Bu);                      /* ch 1 pedal up */
++    usb_host_task(fm1_ms); assert(mi_r == mi_w);        /* nothing twice */
++    /* a ring nearly full: a few at a time, the rest in later passes */
++    line_state = 2; uh.retry_ms = 0;
++    assert(enumerate());
++    for (k = 0; k < 40u; k++) { push_packet(0x40009009u | (k << 16)); poll_n(2); }
++    assert(mi_w - mi_r == 40u);
++    mi_r = mi_w - 30u;                                  /* (30 left in the ring) */
++    usb_host_switch(0); usb_host_task(fm1_ms);          /* host mode off: the session ends */
++    assert(mi_w - mi_r == MQ / 2u);
++    for (n = 2u, k = 0; k < 4u; k++) { mi_r = mi_w; usb_host_task(fm1_ms); n += mi_w - mi_r; }
++    assert(n == 40u && mi_w == mi_r);                   /* (each note once: 2, then 32, then 6) */
++    puts("USB host: a lost session's notes and pedals let go through the input ring: OK");
++}
++#endif
++
++int main(void)
++{
++#if FELUCCA_UAC
++    test_uac_packets();
++    test_uac_disturbed();
++#endif
++    devices_init();
++    test_parse();
++    test_device_mode_untouched();
++    test_keyboard(0);
++    test_keyboard(1);
++    test_no_midi();
++    test_idle_hub(0);
++    test_idle_hub(1);
++    test_failed_probe();
++    test_hub_synth_unplug();
++    test_host_output(0);
++    test_host_output(1);
++    test_endpoint_selection();
++#if FELUCCA_USB_HOST_RELEASE
++    test_release();
++#endif
++    test_mode_lifecycle();
++    puts("USB host: all OK");
++    return 0;
++}
++
++#else
++int main(void)
++{
++    usb_start();
++    assert(usb.up && !usb.config);
++    usb.config = 1;
++    assert(midi_out_try(0x643c9009u));
++    assert(midi_out_room() == MQ - 1u);
++    {   /* (1.19.62, felucca-bsp 80db9c9's test) a SysEx whose bytes come one a packet (CIN 0xF), as macOS sends some
++         * inside a long frame: taken as SysEx (here the update key, F0 22 24 35 7D F7); a note's status alone in CIN 0xF
++         * outside a SysEx is not */
++        static const uint8_t KEY[6] = {0xF0, 0x22, 0x24, 0x35, 0x7D, 0xF7};
++        uint32_t k, w = mi_w;
++        midi_in_event(0x0Fu | 0x90u << 8);
++        assert(!usb.sx_on && mi_w == w);
++        midi_in_event(0x04u | 0xF0u << 8 | 0x22u << 16 | 0x24u << 24);   /* (F0 22 24 in one packet, the rest alone) */
++        for (k = 3; k < 6u; k++)
++            midi_in_event(0x0Fu | (uint32_t)KEY[k] << 8);
++        assert(usb.uboot_req && !usb.sx_on);
++        usb.uboot_req = 0;
++        for (k = 0; k < 6u; k++)                          /* (every byte alone) */
++            midi_in_event(0x0Fu | (uint32_t)KEY[k] << 8);
++        assert(usb.uboot_req);
++        usb.uboot_req = 0;
++    }
++    {   /* (1.19.62, felucca-bsp 3c80360's test) a SETUP that came while the STALL before it was still unserviced:
++         * answered in the same pass (the interrupt that brought the poll was its, and no other comes) */
++        static const uint8_t SET_ADDR[8] = {0x00, 0x05, 9, 0, 0, 0, 0, 0};
++        uint32_t n = usb.setups;
++        memcpy(ep0buf, SET_ADDR, 8);
++        usb.e0_tx = 0;
++        sie_wr(S_INDEX, 0);
++        csr0_rx_kept = 1;
++        regs[0][17] = 0x05;                             /* SentStall + RxPktRdy */
++        ep0_service();
++        csr0_rx_kept = 0;
++        assert(usb.setups == n + 1u && regs[0][17] == 0x48 && usb.has_pend_addr && usb.pend_addr == 9);
++        usb.has_pend_addr = 0;
++        regs[0][17] = 0x04;                             /* SentStall alone: cleared, nothing taken */
++        ep0_service();
++        assert(usb.setups == n + 1u && !regs[0][17]);
++    }
++    usb_detach();
++    usb_retry(5000u);
++    assert(!usb.up);
++    puts("USB device-only/loader: startup, MIDI output, a SysEx byte alone (CIN 0xF), a SETUP behind a STALL and "
++         "detach: OK");
++    return 0;
++}
++#endif
+diff --git a/tools/build.py b/tools/build.py
+index 9297331..65c3d96 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -180,7 +180,7 @@ def build_loader():
+ def build_app():
+     flags = [*CFLAGS, "-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen"]
+     for flag in ("FELUCCA_FLASH", "FELUCCA_OTA", "FELUCCA_OTA_DRYRUN", "FELUCCA_CDC", "FELUCCA_UART",
+-                 "FELUCCA_ICONS", "FELUCCA_SLICE", "FELUCCA_CPU1", "FELUCCA_LOGO_TEXT"):
++                 "FELUCCA_ICONS", "FELUCCA_SLICE", "FELUCCA_CPU1", "FELUCCA_LOGO_TEXT", "FELUCCA_USB_HOST", "SLOOP_DRUM_ONLY"):
+         v = os.environ.get(flag)    # unset: the default in firmware/src/felucca.c
+         if v in ("0", "1"):
+             flags.append(f"-D{flag}={v}")
